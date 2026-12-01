@@ -177,6 +177,8 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
     private var rejoined: Set<Int> = []
     private var silenceJudged: Set<Int> = []
     private var droppedSilent = 0
+    /// 1.29.20 fix pass (Fable 4): chunks whose text the two-key rule dropped; never rejoined.
+    private var noSpeechDropped: Set<Int> = []
     /// M2: repetition-loop runs collapsed + loop chunks dropped (`stt_dropped_loop=<n>`).
     private var loopEvents = 0
     private var scribeChunks = 0
@@ -524,6 +526,7 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
         func agreedNoSpeech() -> Bool {
             guard let voicedMs, voicedMs < Self.minSpeechMs, shadowed?.answeredEmpty == true else { return false }
             shadow?.droppedNoSpeech(index: chunk.index, voicedMs: voicedMs)
+            noSpeechDropped.insert(chunk.index)
             return true
         }
         for attempt in 1...2 {
@@ -814,6 +817,7 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
         for index in originalChunks.keys.sorted() where index >= 1 && plan.count < Self.maxRejoins {
             guard !consumed.contains(index - 1), !consumed.contains(index),
                   !failures.contains(index - 1), !failures.contains(index),
+                  !noSpeechDropped.contains(index - 1), !noSpeechDropped.contains(index),
                   let previous = originalChunks[index - 1], originalChunks[index] != nil,
                   let before = texts[index - 1], let after = texts[index],
                   Self.shouldRejoin(previous: before, current: after,

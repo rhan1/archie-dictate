@@ -5,11 +5,13 @@ import DictateCore
 /// archie-62820 Item 2 (Dictate 1.29.20): a chunk the host's speech detector finds no speech in, and the Mac
 /// engine already answered empty, adds no text (12-01: room noise came back as "TKyo? Dictate TKyo? I love you.").
 private actor InventingCloud: HTTPTransport {
+    let text: String
+    init(text: String = "I love you.") { self.text = text }
     private(set) var requests = 0
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         requests += 1
         try await Task.sleep(for: .milliseconds(300))      // the Mac engine has answered by now
-        let body = try JSONSerialization.data(withJSONObject: ["text": "I love you."])
+        let body = try JSONSerialization.data(withJSONObject: ["text": text])
         return (body, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
 }
@@ -60,6 +62,22 @@ struct A62820NoSpeechGateTests {
         let ok = r.text == "I love you." && r.requests == 3 && r.asked == [0, 1, 2] && r.emitted == [0, 1, 2]
             && r.lines.sorted() == ["stt_chunk=1 dropped_by=no_speech_agreed voiced_ms=0", "stt_chunk=2 dropped_by=no_speech_agreed voiced_ms=0"]
         print("P \(ok ? "GREEN" : "RED") dk_noise_chunks_never_reach_the_text=\(ok ? 1 : 0) text=\"\(r.text)\" cloud_requests=\(r.requests) lines=\(r.lines.count)")
+        #expect(ok)
+    }
+
+    /// Fix pass (Fable 4): a dropped noise chunk is never re-uploaded with its neighbour by the dictation rejoin
+    /// guard (a chunk ending "check it" before it). RED (mutation: the rejoin plan ignores drops): one rejoin.
+    @Test func dropped_chunk_never_rejoined() async {
+        let cloud = InventingCloud(text: "please check it"), logged = Lines()
+        let shadow = LocalSTTShadow(path: "test", engine: SilentMac(text: ""), mic: { "builtin" }, log: { logged.add($0) })
+        let engine = GroqChunkedTranscriber(transport: cloud, apiKey: { "groq-key" }, prompt: "Archie", fillerLeadIn: false,
+                                            rejoinGuard: true, shadow: shadow, speechMs: { index, _ in index == 0 ? 1_500 : 0 })
+        for index in 0 ..< 2 {
+            engine.submit(PauseChunker.Chunk(index: index, samples: [Int16](repeating: 900, count: 24_000), cutKind: .pause, quietRunMs: 250))
+        }
+        let result = await engine.finish()
+        let ok = result.rejoins == 0 && result.text == "please check it" && logged.all.contains { $0.contains("stt_chunk=1 dropped_by=no_speech_agreed") }
+        print("P \(ok ? "GREEN" : "RED") dropped_chunk_never_rejoined=\(ok ? 1 : 0) rejoins=\(result.rejoins) text=\"\(result.text)\"")
         #expect(ok)
     }
 
