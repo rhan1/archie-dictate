@@ -132,6 +132,8 @@ public struct DictationTimeline: Sendable, Equatable {
     public func localSTT(_ provider: (@Sendable () -> (any LocalChunkSTT)?)?) { controller.localSTTProvider = provider }
     /// 1.29.19 (Archie 62.8.19): a side-by-side engine asked at each dictation start; it only measures (nil = none).
     public func localSTTShadow(_ provider: (@Sendable () -> LocalSTTShadow?)?) { controller.localSTTShadowProvider = provider }
+    /// 1.29.20: the host's speech detector for each chunk (see `GroqChunkedTranscriber.minSpeechMs`).
+    public func speechGate(_ provider: (@Sendable () -> (@Sendable (Int, [Int16]) -> Int)?)?) { controller.speechMsProvider = provider }
     public func pasteHeld() { controller.enginePasteHeld() }
     public func copyHeld() { controller.engineCopyHeld() }
 

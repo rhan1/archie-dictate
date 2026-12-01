@@ -150,6 +150,11 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
     private let local: (any LocalChunkSTT)?
     /// 1.29.19 (Archie 62.8.19): measures only; its answer is never used (`LocalSTTShadow`).
     private let shadow: LocalSTTShadow?
+    /// 1.29.20 (Archie 62.8.20 Item 2): the host's speech detector -- ms of speech in a chunk (index, 24 kHz PCM).
+    /// A chunk under `minSpeechMs` that the side-by-side Mac engine has ALREADY answered empty adds no text
+    /// (Whisper invents words in room noise); its cloud request is unchanged and nothing waits for the Mac.
+    private let speechMs: (@Sendable (Int, [Int16]) -> Int)?
+    public static let minSpeechMs = 300
     private var localChunks = 0
     private var localFallbacks = 0
     private let vocabulary: String
@@ -215,13 +220,15 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
                             onChunkSegments: (@Sendable (Int, String) -> Void)? = nil,
                             onGroqRateLimit: (@Sendable (GroqRateLimit) -> Void)? = nil,
                             local: (any LocalChunkSTT)? = nil, shadow: LocalSTTShadow? = nil,
+                            speechMs: (@Sendable (Int, [Int16]) -> Int)? = nil,
                             clock: any DictateClock = SystemClock()) {
         self.init(transport: transport, apiKey: apiKey, prompt: prompt, fillerLeadIn: fillerLeadIn, leadIn: leadIn,
                   firstMinimumSeconds: firstMinimumSeconds, firstMaximumSeconds: firstMaximumSeconds,
                   hedgeAfterMs: hedgeAfterMs, finalSplitSeconds: finalSplitSeconds, finalModel: finalModel,
                   rejoinGuard: rejoinGuard, lowSpeechGuard: lowSpeechGuard, edgeGuard: edgeGuard,
                   scribeAPIKey: scribeAPIKey, onChunkText: onChunkText, onChunkTrace: onChunkTrace,
-                  onChunkSegments: onChunkSegments, onGroqRateLimit: onGroqRateLimit, local: local, shadow: shadow, clock: clock)
+                  onChunkSegments: onChunkSegments, onGroqRateLimit: onGroqRateLimit, local: local, shadow: shadow,
+                  speechMs: speechMs, clock: clock)
     }
 
     public init(transport: HTTPTransport, apiKey: @escaping @Sendable () throws -> String, prompt: String,
@@ -235,7 +242,9 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
                 onChunkSegments: (@Sendable (Int, String) -> Void)? = nil,
                 onGroqRateLimit: (@Sendable (GroqRateLimit) -> Void)? = nil,
                 local: (any LocalChunkSTT)? = nil, shadow: LocalSTTShadow? = nil,
+                speechMs: (@Sendable (Int, [Int16]) -> Int)? = nil,
                 clock: any DictateClock = SystemClock()) {
+        self.speechMs = speechMs
         self.local = local
         self.shadow = local == nil ? shadow : nil       // 1.29.19: local on = local is the real path, no shadow
         var client = TranscriptionClient(transport: transport, apiKey: apiKey)
@@ -510,6 +519,13 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
         }
         let wav = FLACEncoder.upload16k(pcm16k)
         let shadowed = shadow?.begin(index: chunk.index, pcm16k: pcm16k), cloudStart = DispatchTime.now().uptimeNanoseconds
+        let voicedMs = shadowed == nil ? nil : speechMs?(chunk.index, chunk.samples)
+        // Called with the lock held where the cloud text is kept: both keys agree -> no text.
+        func agreedNoSpeech() -> Bool {
+            guard let voicedMs, voicedMs < Self.minSpeechMs, shadowed?.answeredEmpty == true else { return false }
+            shadow?.droppedNoSpeech(index: chunk.index, voicedMs: voicedMs)
+            return true
+        }
         for attempt in 1...2 {
             if Task.isCancelled || lock.withLock({ cancelled }) { return }
             let start = DispatchTime.now().uptimeNanoseconds
@@ -551,7 +567,7 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
                 droppedSegmentConf += confident.dropped
                 // M2: a Whisper repetition loop is collapsed or dropped before it is streamed or joined.
                 let guarded = RepetitionGuard.guardChunk(confident.text, audioSeconds: Self.seconds(chunk.samples.count))
-                texts[chunk.index] = guarded.text
+                texts[chunk.index] = agreedNoSpeech() ? "" : guarded.text
                 segmentsByIndex[chunk.index] = confident.segments
                 loopEvents += guarded.loops
                 return (true, onChunkSegments == nil ? "" : SegmentConfidence.describe(outcome.segments, windows: windows))
@@ -602,7 +618,7 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
                 if let text = response.text {
                     scribeChunks += 1
                     let guarded = RepetitionGuard.guardChunk(text, audioSeconds: Self.seconds(chunk.samples.count))
-                    texts[chunk.index] = guarded.text
+                    texts[chunk.index] = agreedNoSpeech() ? "" : guarded.text
                     loopEvents += guarded.loops
                     return true
                 }

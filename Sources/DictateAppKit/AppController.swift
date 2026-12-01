@@ -73,6 +73,7 @@ public final class AppController {
     /// 1.29.15: the host's on-device engine, asked at each dictation start (nil or no provider = cloud only).
     var localSTTProvider: (@Sendable () -> (any LocalChunkSTT)?)?
     var localSTTShadowProvider: (@Sendable () -> LocalSTTShadow?)?
+    var speechMsProvider: (@Sendable () -> (@Sendable (Int, [Int16]) -> Int)?)?
     /// v1.27 FR1-F: every open trace by session id; closed when that session's end line is written.
     private var transcriptTraces: [String: TranscriptTrace] = [:]
     /// Tests: traces still open (0 once every session has ended).
@@ -845,7 +846,8 @@ public final class AppController {
                        trace.chunk(index: index, final: final, prompt: prompt, raw: raw)
                    } },
                    onChunkSegments: trace.map { trace in { index, description in trace.segments(index: index, description) } },
-                   onGroqRateLimit: { [rateLimitRelay] in rateLimitRelay.observe($0) }, local: localSTTProvider?(), shadow: shadow)
+                   onGroqRateLimit: { [rateLimitRelay] in rateLimitRelay.observe($0) }, local: localSTTProvider?(), shadow: shadow,
+                   speechMs: speechMsProvider?())
                 chunked = streaming
                 recorder.onPCMChunk = { [pcmTap] pcm in
                     engine.append(pcm)

@@ -30,14 +30,33 @@ public final class LocalSTTShadow: @unchecked Sendable {
     public final class Ticket: @unchecked Sendable {
         let index: Int
         let local: Task<Outcome?, Never>       // nil: not sent (silent, short, or after `end()`): no line
+        private let lock = NSLock()
+        private var answer: Outcome?
         init(_ index: Int, _ local: Task<Outcome?, Never>) { (self.index, self.local) = (index, local) }
+        func set(_ outcome: Outcome?) { lock.withLock { answer = outcome } }
+        /// 1.29.20: the Mac engine has ALREADY answered this chunk with nothing (never waits for it).
+        public var answeredEmpty: Bool { lock.withLock { answer?.result == "local_empty" } }
     }
 
     /// Called before the chunk's cloud request; only spawns the background work and returns. After `end()`,
     /// nothing is sent.
     public func begin(index: Int, pcm16k: [Int16]) -> Ticket {
         let wasEnded = lock.withLock { ended }
-        return Ticket(index, Task.detached(priority: .utility) { [self] in wasEnded ? nil : await run(pcm16k) })
+        let box = TicketBox()
+        let ticket = Ticket(index, Task.detached(priority: .utility) { [self] in
+            let outcome = wasEnded ? nil : await run(pcm16k)
+            box.ticket?.set(outcome)
+            return outcome
+        })
+        box.ticket = ticket
+        return ticket
+    }
+    private final class TicketBox: @unchecked Sendable { weak var ticket: Ticket? }
+
+    /// 1.29.20 (Archie 62.8.20 Item 2): a chunk's cloud text was dropped -- no speech by the host's detector and
+    /// nothing from the Mac engine. One line, no text.
+    public func droppedNoSpeech(index: Int, voicedMs: Int) {
+        log("stt_chunk=\(index) dropped_by=no_speech_agreed voiced_ms=\(voicedMs)")
     }
 
     /// The cloud's text for that chunk was used; the line is logged once the local side answers or times out.
