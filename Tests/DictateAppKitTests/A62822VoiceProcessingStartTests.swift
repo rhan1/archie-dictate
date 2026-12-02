@@ -194,6 +194,34 @@ struct A62822VoiceProcessingStartTests {
         _ = f.recorder.stop()
     }
 
+    /// Fix pass (Fable B1): the host learns the Mac-mic VP bridge from ONE note, emitted before the built-in's first
+    /// frame; the Bluetooth, Bluetooth-output, dictation and VP-off fixtures never emit it.
+    @Test func vp_bridge_note_before_first_builtin_frame() throws {
+        final class Lines: @unchecked Sendable { let lock = NSLock(); var all: [String] = [] }
+        let lines = Lines()
+        AppController.setNoteSink { line in lines.lock.withLock { lines.all.append(line) } }
+        defer { AppController.setNoteSink(nil) }
+        func count() -> Int { lines.lock.withLock { lines.all.filter { $0.hasSuffix("dictate: bridge_src=builtin reason=vp_start") }.count } }
+        let f = Fixture()
+        var atFirstFrame = -1
+        f.vpStart = { atFirstFrame = count(); try f.deliver(.builtin, at: f.t0) }
+        try f.start()
+        let vp = count()
+        _ = f.recorder.stop()
+        var others: [Int] = []
+        for g in [Fixture(input: .bluetooth, outputBluetooth: true), Fixture(input: .builtin, outputBluetooth: true),
+                  Fixture(kind: .dictation), Fixture(voiceProcessing: false)] {
+            let before = count()
+            try g.start()
+            try g.deliver(.headset, at: g.t0)
+            _ = g.recorder.stop()
+            others.append(count() - before)
+        }
+        let ok = atFirstFrame == 1 && vp == 1 && others == [0, 0, 0, 0]
+        print("P \(ok ? "GREEN" : "RED") vp_bridge_note_before_first_builtin_frame=\(ok ? 1 : 0) at_first_frame=\(atFirstFrame) vp_notes=\(vp) other_paths=\(others)")
+        #expect(ok)
+    }
+
     /// Headset/Bluetooth/dictation/VP-off fixtures: the unit calls, the built-in bridge decision and every literal are
     /// the base's (run under mutation M1 too: identical output).
     @Test func other_path_unchanged() throws {

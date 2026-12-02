@@ -418,6 +418,7 @@ public final class AudioRecorder: CaptureEngine {
             if let reason { AppController.note("bridge_src=none reason=\(reason)") }
             return
         }
+        if voiceProcessing { AppController.note("bridge_src=builtin reason=vp_start") }   // fix pass: before its first frame
         let ready = startBuiltin(unit, epoch: epoch, queue: lock.withLock { builtinQueue })
         _ = ready.wait(timeout: .now() + Self.builtinSetupWait)
     }
