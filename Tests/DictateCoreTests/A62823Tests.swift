@@ -119,9 +119,11 @@ struct A62823Tests {
     @Test func hedge_clock_starts_on_the_wire() async {
         let slowConnect = await hedge(wireDelayMs: 1_500)                  // on the wire at 1.5 s, Groq answers at 2.3 s
         let reused = await hedge(wireDelayMs: 0, serverMs: 2_300)          // genuinely slow Groq: Scribe still at 2 s
+        let lateWire = await hedge(wireDelayMs: 2_800, serverMs: 1_600)    // on the wire at 2.8 s, answers at 4.4 s (< wire + 2 s)
         let ok = slowConnect.text.hasPrefix("Groq words") && slowConnect.scribe == 0
             && reused.text == "Scribe words." && reused.scribe == 1
-        print("P \(ok ? "GREEN" : "RED") hedge_clock_starts_on_the_wire=\(ok ? 1 : 0) slow_connect_text=\(slowConnect.text.hasPrefix("Groq") ? "groq" : "scribe") slow_connect_scribe=\(slowConnect.scribe) slow_groq_text=\(reused.text.hasPrefix("Groq") ? "groq" : "scribe") slow_groq_scribe=\(reused.scribe) slow_groq_scribe_after_ms=\(reused.scribeAfterMs.map(String.init) ?? "-")")
+            && lateWire.text.hasPrefix("Groq words") && lateWire.scribe == 0
+        print("P \(ok ? "GREEN" : "RED") hedge_clock_starts_on_the_wire=\(ok ? 1 : 0) slow_connect_text=\(slowConnect.text.hasPrefix("Groq") ? "groq" : "scribe") slow_connect_scribe=\(slowConnect.scribe) slow_groq_text=\(reused.text.hasPrefix("Groq") ? "groq" : "scribe") slow_groq_scribe=\(reused.scribe) slow_groq_scribe_after_ms=\(reused.scribeAfterMs.map(String.init) ?? "-") late_wire_text=\(lateWire.text.hasPrefix("Groq") ? "groq" : "scribe") late_wire_scribe=\(lateWire.scribe)")
         #expect(ok)
     }
 
@@ -160,7 +162,7 @@ struct A62823Tests {
     @Test func speech_chunk_keeps_full_prompt() async {
         let full = GroqChunkedTranscriber.fillerLeadIn + " " + Self.vocabulary
         let gated = await quiet(detector: { _, _ in 3_000 })                 // both chunks speech
-        let none = await quiet(detector: nil)                                 // no host detector (Archie ⌥⌥ dictation)
+        let none = await quiet(detector: nil)                                 // a host without a detector
         let ok = gated.prompts.values.allSatisfy { $0.hasPrefix(full) } && none.prompts.values.allSatisfy { $0.hasPrefix(full) }
             && gated.prompts.count == 2 && none.prompts.count == 2
         print("P \(ok ? "GREEN" : "RED") speech_chunk_keeps_full_prompt=\(ok ? 1 : 0) gated_full=\(gated.prompts.values.filter { $0.hasPrefix(full) }.count)/2 no_detector_full=\(none.prompts.values.filter { $0.hasPrefix(full) }.count)/2")

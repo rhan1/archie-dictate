@@ -413,9 +413,13 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
                 let hedge = Duration.milliseconds(Self.scribeHedgeAfterMs)
                 try await clock.sleep(until: queued.advanced(by: hedge))
                 // On the wire within 50 ms of the queue (a reused connection, a transport that cannot tell): as before.
+                // Later: 2 s from the wire; still not on the wire at 4 s from the queue: now (fix pass, Codex 1).
                 if wire.at.map({ $0 > queued.advanced(by: .milliseconds(50)) }) ?? true {
                     let backstop = queued.advanced(by: hedge * 2)
-                    try await clock.sleep(until: min(wire.at.map { $0.advanced(by: hedge) } ?? backstop, backstop))
+                    while wire.at == nil, clock.now() < backstop {
+                        try await clock.sleep(until: min(clock.now().advanced(by: .milliseconds(50)), backstop))
+                    }
+                    if let onWire = wire.at, onWire.advanced(by: hedge) > clock.now() { try await clock.sleep(until: onWire.advanced(by: hedge)) }
                 }
                 if !Task.isCancelled { continuation.yield(.scribeHedge) }
             } catch {}
