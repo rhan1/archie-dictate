@@ -6,6 +6,9 @@ public protocol HTTPTransport: Sendable {
     /// Same as `send`, plus ms from request start to the response's first
     /// byte when the transport can measure it.
     func sendTimed(_ request: URLRequest) async throws -> (Data, HTTPURLResponse, Int?)
+    /// 1.29.22 (Archie 62.8.23 Item 1): `onWire` runs once when the request body starts going out (its connection
+    /// is open). A transport that cannot tell runs it at once (the clock then starts when the request is queued).
+    func send(_ request: URLRequest, onWire: @escaping @Sendable () -> Void) async throws -> (Data, HTTPURLResponse)
 }
 
 extension HTTPTransport {
@@ -13,6 +16,21 @@ extension HTTPTransport {
         let (data, response) = try await send(request)
         return (data, response, nil)
     }
+
+    public func send(_ request: URLRequest, onWire: @escaping @Sendable () -> Void) async throws -> (Data, HTTPURLResponse) {
+        onWire()
+        return try await send(request)
+    }
+}
+
+/// Runs its action once: on the task's first body bytes, else when the request ends.
+final class WireDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var action: (@Sendable () -> Void)?
+    init(_ action: @escaping @Sendable () -> Void) { self.action = action }
+    func fire() { lock.withLock { () -> (@Sendable () -> Void)? in defer { action = nil }; return action }?() }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
+                    totalBytesSent: Int64, totalBytesExpectedToSend: Int64) { fire() }
 }
 
 /// Collects URLSessionTaskMetrics for one task.
@@ -46,6 +64,14 @@ public struct URLSessionTransport: HTTPTransport {
 
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        return (data, http)
+    }
+
+    public func send(_ request: URLRequest, onWire: @escaping @Sendable () -> Void) async throws -> (Data, HTTPURLResponse) {
+        let wire = WireDelegate(onWire)
+        defer { wire.fire() }
+        let (data, response) = try await session.data(for: request, delegate: wire)
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         return (data, http)
     }

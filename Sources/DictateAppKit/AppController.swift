@@ -834,7 +834,7 @@ public final class AppController {
                 }, scribeAPIKey: {
                     guard let key = keys.key(for: "elevenlabs-api") else { throw TranscriptionError.missingKey }
                     return key
-                }, prompt: prompt,
+                }, prompt: prompt, hedgeAfterMs: GroqChunkedTranscriber.dictationHedgeAfterMs,
                    rejoinGuard: GroqChunkedTranscriber.rejoinGuardEnabled(environment: ProcessInfo.processInfo.environment),
                    lowSpeechGuard: GroqChunkedTranscriber.lowSpeechGuardEnabled(environment: ProcessInfo.processInfo.environment),
                    edgeGuard: GroqChunkedTranscriber.edgeGuardEnabled(environment: ProcessInfo.processInfo.environment),

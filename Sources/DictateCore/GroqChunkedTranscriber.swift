@@ -12,6 +12,9 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
     /// 1.29.9 (archie-6276 Fix 2): a chunk Groq has not answered by now is also sent to Scribe (the
     /// fallback Archie 62.7.1 added); the first good answer wins. A fast Groq never pays for Scribe.
     public static let scribeHedgeAfterMs = 2_000
+    /// 1.29.22 (Archie 62.8.23 Item 1): dictation starts no duplicate Groq upload (conversation never has): live
+    /// 12-01/12-02 every dictation chunk sent one at 700 ms and none of 17 won; it only shares the uplink.
+    public static let dictationHedgeAfterMs = 60_000
     /// 1.29.15 (Archie 62.8.8): a host's on-device engine (`local:`) gets this long per chunk; then the cloud path.
     public static let localTimeoutMs = 1_500
 
@@ -357,9 +360,11 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
         var segments: [EdgeSentenceGuard.Segment]? = nil
     }
 
-    private func send(_ request: URLRequest) async -> Response {
+    private func send(_ request: URLRequest, onWire: (@Sendable () -> Void)? = nil) async -> Response {
         do {
-            let (data, response) = try await client.transport.send(request)
+            let (data, response): (Data, HTTPURLResponse)
+            if let onWire { (data, response) = try await client.transport.send(request, onWire: onWire) }
+            else { (data, response) = try await client.transport.send(request) }
             onGroqRateLimit?(GroqRateLimit(response: response, endpoint: .stt))
             guard (200...299).contains(response.statusCode) else { return Response(text: nil, http: response) }
             // v1.28 FR4-A: `verbose_json` adds `segments[]`; a reply without them (or with malformed ones) is text only.
@@ -390,8 +395,9 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
     /// cancellation. Only this consumer publishes responses; late losers are ignored.
     private func requestAttempt(_ request: URLRequest, hedged: Bool, scribeWAV: Data? = nil) async -> AttemptResult {
         let (events, continuation) = AsyncStream<RequestEvent>.makeStream()
+        let queued = clock.now(), wire = WireMark(clock)
         let primary = Task.detached { [self] in
-            continuation.yield(.response(1, await send(request)))
+            continuation.yield(.response(1, await send(request, onWire: { wire.mark() })))
         }
         let timer: Task<Void, Never>? = hedged ? Task.detached { [clock, hedgeAfterMs] in
             do {
@@ -400,9 +406,17 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
             } catch {}
         } : nil
         // Both Groq attempts get the Scribe hedge (Fable read 2: a fast attempt-1 failure then a slow attempt 2).
+        // 1.29.22 (Archie 62.8.23 Item 1): the 2 s are counted from when Groq's request is on the wire (a slow connect
+        // is not a slow Groq); a request still not on the wire fires the hedge at twice that from the queue.
         let scribeTimer: Task<Void, Never>? = scribeClient != nil && scribeWAV != nil ? Task.detached { [clock] in
             do {
-                try await clock.sleep(until: clock.now().advanced(by: .milliseconds(Self.scribeHedgeAfterMs)))
+                let hedge = Duration.milliseconds(Self.scribeHedgeAfterMs)
+                try await clock.sleep(until: queued.advanced(by: hedge))
+                // On the wire within 50 ms of the queue (a reused connection, a transport that cannot tell): as before.
+                if wire.at.map({ $0 > queued.advanced(by: .milliseconds(50)) }) ?? true {
+                    let backstop = queued.advanced(by: hedge * 2)
+                    try await clock.sleep(until: min(wire.at.map { $0.advanced(by: hedge) } ?? backstop, backstop))
+                }
                 if !Task.isCancelled { continuation.yield(.scribeHedge) }
             } catch {}
         } : nil
@@ -521,7 +535,11 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
         }
         let wav = FLACEncoder.upload16k(pcm16k)
         let shadowed = shadow?.begin(index: chunk.index, pcm16k: pcm16k), cloudStart = DispatchTime.now().uptimeNanoseconds
-        let voicedMs = shadowed == nil ? nil : speechMs?(chunk.index, chunk.samples)
+        // 1.29.22 (Archie 62.8.23 Item 3): a chunk the host's speech detector finds under `minSpeechMs` of speech gets the
+        // EMPTY prompt, like a short final chunk (12-02: room noise came back as the vocabulary word "Dictate").
+        let detectedMs = speechMs?(chunk.index, chunk.samples)
+        let noPrompt = emptyPrompt || detectedMs.map { $0 < Self.minSpeechMs } == true
+        let voicedMs = shadowed == nil ? nil : detectedMs
         // Called with the lock held where the cloud text is kept: both keys agree -> no text.
         func agreedNoSpeech() -> Bool {
             guard let voicedMs, voicedMs < Self.minSpeechMs, shadowed?.answeredEmpty == true else { return false }
@@ -538,7 +556,7 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
                 do { key = try client.apiKey().trimmingCharacters(in: .whitespacesAndNewlines) }
                 catch { throw TranscriptionError.missingKey }
                 guard !key.isEmpty else { throw TranscriptionError.missingKey }
-                let prompt = emptyPrompt ? "" : lock.withLock {
+                let prompt = noPrompt ? "" : lock.withLock {
                     let tail = texts[chunk.index - 1].map { String($0.suffix(200)) } ?? ""
                     return (leadIn.isEmpty ? "" : leadIn + " ") + vocabulary +
                            (tail.isEmpty ? "" : " " + tail)
@@ -561,7 +579,7 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
                 calls.append(Call(index: chunk.index, attempt: attempt, model: viaScribe ? scribeClient?.modelID ?? model : model, isFinal: isFinal,
                                   isRejoin: false, milliseconds: Self.ms(from: start),
                                   status: outcome.status, hedgeFired: outcome.hedgeFired || viaScribe,
-                                  winningRequest: outcome.winningRequest, prompt: emptyPrompt || viaScribe ? "none" : "full"))
+                                  winningRequest: outcome.winningRequest, prompt: noPrompt || viaScribe ? "none" : "full"))
                 guard let text = outcome.text else { return (false, "") }
                 if viaScribe { scribeChunks += 1 }
                 // v1.28 FR5-A: segments Whisper itself marks as no speech / a loop go before any other guard.
@@ -577,7 +595,7 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
             }
             if accepted.ok, let text = outcome.text {
                 shadow?.finish(shadowed, cloudText: text, cloudMs: Self.ms(from: cloudStart), provider: viaScribe ? "scribe" : "groq")
-                onChunkTrace?(chunk.index, isFinal, emptyPrompt || viaScribe ? "none" : "full", text)
+                onChunkTrace?(chunk.index, isFinal, noPrompt || viaScribe ? "none" : "full", text)
                 onChunkSegments?(chunk.index, accepted.segments)
                 emitChunk(chunk, fallbackText: text)
                 return
@@ -899,6 +917,16 @@ public final class GroqChunkedTranscriber: @unchecked Sendable {
     private static func ms(from start: UInt64) -> Int {
         Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
     }
+}
+
+/// The first instant a request was on the wire (1.29.22).
+final class WireMark: @unchecked Sendable {
+    private let lock = NSLock()
+    private let clock: any DictateClock
+    private var first: ContinuousClock.Instant?
+    init(_ clock: any DictateClock) { self.clock = clock }
+    func mark() { let now = clock.now(); lock.withLock { if first == nil { first = now } } }
+    var at: ContinuousClock.Instant? { lock.withLock { first } }
 }
 
 extension GroqChunkedTranscriber.Result {
