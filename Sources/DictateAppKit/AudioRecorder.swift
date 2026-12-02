@@ -1821,21 +1821,26 @@ public final class AudioRecorder: CaptureEngine {
 
     private func makeCaptureInputUnit(_ mode: CaptureVoiceProcessing.Unit) throws -> CaptureInputUnit {
         if mode == .vpio {
-            var tapFormat: AVAudioFormat?
             return CaptureInputUnit(start: {
-                // 1.29.21 (Item 2): the tap takes the graph's one client format; consume converts to 24 kHz mono as before.
-                do { try self.installConvertingTapAndStart(reconcilingStaleOutput: false, tapFormat: tapFormat) }
+                // VPIO owns its rate/layout. A nil tap accepts its output;
+                // consume converts every buffer to 24 kHz mono as before.
+                do { try self.installConvertingTapAndStart(reconcilingStaleOutput: false) }
                 catch { throw CaptureVoiceProcessing.Refusal(reason: "start_refused", code: (error as NSError).code) }
             }, dispose: {
                 self.teardownEngine()
             }, configure: { ducking in
                 do {
                     try captureObjC {
+                        let input = try self.requireEngine().inputNode
                         // A throwing enable can leave the graph partially changed too.
                         self.voiceProcessingEngine = true
-                        // 1.29.14: VPIO's output (mixer → output) is wired before start, so a host speech player joins
-                        // this unit's echo reference; 1.29.21: with the same client format as the tap (Apple's -10875).
-                        tapFormat = try VoiceProcessingGraph.fixed.build(on: VoiceProcessingIO(engine: self.requireEngine()))
+                        if !input.isVoiceProcessingEnabled { try input.setVoiceProcessingEnabled(true) }
+                        guard input.isVoiceProcessingEnabled else {
+                            throw CaptureVoiceProcessing.Refusal(reason: "enable_refused")
+                        }
+                        // 1.29.14: wire VPIO's output (mixer → output) before start, so a host speech player
+                        // joins this unit's echo reference without re-wiring a running graph.
+                        _ = try self.requireEngine().mainMixerNode
                     }
                 } catch {
                     throw CaptureVoiceProcessing.Refusal(reason: "enable_refused")
@@ -1950,7 +1955,7 @@ public final class AudioRecorder: CaptureEngine {
     /// format and verify the node's output before prepare/start. Equal formats keep `nil`.
     /// Invalid hardware (0 Hz / 0 channels) throws dictate.in_place_format code 1 before native start; on a dictation
     /// retap this becomes config_retap_error → .failed → the same restart request previously made for -10868.
-    private func installConvertingTapAndStart(reconcilingStaleOutput: Bool? = nil, tapFormat: AVAudioFormat? = nil) throws {
+    private func installConvertingTapAndStart(reconcilingStaleOutput: Bool? = nil) throws {
         let reconciling = reconcilingStaleOutput ?? mayReconcileStaleOutput()
         let native = engineNative                  // 1.29: this recorder's AVAudioEngine (or the offline seam's fake)
         try captureObjC {
@@ -1959,7 +1964,7 @@ public final class AudioRecorder: CaptureEngine {
             if mismatch {
                 AppController.note("bt_reattach_converted=1 hw=\(Int(hardware.sampleRate))Hz/\(hardware.channelCount)ch out=\(Int(output.sampleRate))Hz/\(output.channelCount)ch")
             }
-            var requested: AVAudioFormat? = tapFormat
+            var requested: AVAudioFormat?
             // T5-h: on every eligible plain stopped graph the hardware is validated BEFORE tap/prepare/start, independently
             // of equality (an equal 0 Hz / 0 ch pair is as unusable as a mismatched one). VALID equal formats keep the nil tap.
             if reconciling {

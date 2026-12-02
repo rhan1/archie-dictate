@@ -1,12 +1,10 @@
 import AVFoundation
-import DictateAppKit
-import DictateCore
 import Foundation
 
 // vp-start --graph base|fixed   (architect only: opens the default input/output with voice processing; plays NOTHING)
 // Prints exactly one line and exits 0 (started) or 1 (refused):
 // VP_PROBE result=<started|refused> err=<code|-> in_fmt=<rate/ch> out_fmt=<rate/ch> first_buffer_ms=<n|-> init_ms=<n>
-// Order = DictateKit's conversation VP start: graph (enable + client formats) → minimum ducking → the >2-channel
+// Order = DictateKit's conversation VP start (graph code in Graph.swift): graph (enable + client formats) → minimum ducking → the >2-channel
 // guard → tap → prepare → start. `in_fmt` = the input node's bus-0 client format after the tap, `out_fmt` = the
 // mainMixer → output connection's. Both ms are from the probe's start (before enabling), like tap2 → first kept.
 let t0 = ProcessInfo.processInfo.systemUptime
