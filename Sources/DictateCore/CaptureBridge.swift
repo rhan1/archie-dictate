@@ -158,9 +158,11 @@ public struct CaptureBridge {
         return bridgeSource == "builtin" && builtinFrames == 0 ? "builtin_no_audio" : nil
     }
 
+    /// 1.29.21 (archie-62822 Item 1): `voiceProcessing` = a built-in default input whose engine attempts voice
+    /// processing: the built-in unit carries until the engine's first buffer, which takes over at the continuity point.
     public mutating func start(defaultInput: DefaultInput, hasBuiltin: Bool,
                                epoch token: CaptureEpoch = CaptureEpoch(),
-                               sole: Source? = nil) {
+                               sole: Source? = nil, voiceProcessing: Bool = false) {
         self = CaptureBridge()
         epoch = token
         if sole == .builtin {
@@ -171,7 +173,7 @@ public struct CaptureBridge {
             builtinAlive = true
             return
         }
-        if defaultInput == .builtin { skipReason = "default_builtin" }
+        if defaultInput == .builtin { skipReason = voiceProcessing && hasBuiltin ? nil : "default_builtin" }
         else if defaultInput != .bluetooth { skipReason = "not_bluetooth" }
         else if !hasBuiltin { skipReason = "no_builtin" }
         bluetooth = defaultInput == .bluetooth
@@ -288,6 +290,7 @@ public struct CaptureBridge {
         }
         if source == .headset, bluetooth { arbitrate(&result, at: time, frames: frames,
                                                      arrivedAt: arrivedAt, peak: peak, builtinFresh: builtinFresh) }
+        else if source == .headset, state == .builtinOnly { takeOver(reason: "engine_started"); result.releaseBuiltin = true }
         // v1.13 (L1): the built-in buffer that completes the witness hands the dictation back; the
         // owner replays it from standby, from where the headset's silence began.
         if source == .builtin, canSwitchBack, bluetooth, witnessed {

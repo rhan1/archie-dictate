@@ -166,8 +166,8 @@ public struct CaptureFeed {
     public mutating func start(defaultInput: CaptureBridge.DefaultInput, hasBuiltin: Bool,
                                epoch: CaptureEpoch = CaptureEpoch(),
                                startupPolicy: CaptureHealth.StartupPolicy = .standard,
-                               sole: CaptureBridge.Source? = nil) {
-        bridge.start(defaultInput: defaultInput, hasBuiltin: hasBuiltin, epoch: epoch, sole: sole)
+                               sole: CaptureBridge.Source? = nil, voiceProcessing: Bool = false) {
+        bridge.start(defaultInput: defaultInput, hasBuiltin: hasBuiltin, epoch: epoch, sole: sole, voiceProcessing: voiceProcessing)
         ring.removeAll()
         standby.removeAll()
         headsetHistory.removeAll()
