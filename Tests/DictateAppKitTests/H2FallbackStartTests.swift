@@ -86,7 +86,11 @@ struct H2FallbackStartTests {
                     self.events.append("start_\(mode.rawValue)")
                     self.starts += 1
                 }
-            }, dispose: { self.disposeVP() }, configure: { _ in self.vpAllocated = true },
+            }, dispose: { self.disposeVP() }, configure: { _ in
+                self.vpAllocated = true
+                // Exercise the historical fallback selector with an explicit synthetic refusal.
+                if self.channels > 2 { throw CaptureVoiceProcessing.Refusal(reason: "multichannel_input") }
+            },
                 hardwareChannels: { self.channels })
         }
         func selectBuiltIn() throws {

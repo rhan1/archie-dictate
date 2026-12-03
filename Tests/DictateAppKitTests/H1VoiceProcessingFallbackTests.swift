@@ -152,19 +152,19 @@ struct H1VoiceProcessingFallbackTests {
         }
     }
 
-    @Test func multichannelInputFallsBackBeforeVPTapStarts() throws {
+    @Test func multichannelInputStartsVPWhenBuffersArrive() throws {
         let f = RecorderFixture(channels: 9)
         defer { f.lifecycle.end(.cancel) }
         #expect(f.lifecycle.beginRecording(at: 0))
         let lease = try #require(f.recorder.currentLease)
         let epoch = f.lifecycle.epoch
-        #expect(f.events == ["make_vpio", "configure_vpio", "read_channels", "dispose_vpio", "make_halout", "start_halout"])
-        #expect(f.recorder.stats.voiceProcessing == "fallback")
+        #expect(f.events == ["make_vpio", "configure_vpio", "start_vpio"])
+        #expect(f.recorder.stats.voiceProcessing == "on")
         for step in 1...40 { try f.tick(to: Double(step) / 10, deliver: true) }
         #expect(f.failure == nil && f.lifecycleFailures == 0 && f.kept == 40 * 2_400)
         #expect(f.recorder.currentLease === lease && f.lifecycle.epoch === epoch)
         #expect(f.starts == 1 && f.stops == 0 && f.warnings.isEmpty)
-        print("H1 GREEN vp_requested=1 hw_channels=9 fallback=multichannel_input buffers>0 outcome=ok")
+        print("H1 GREEN vp_requested=1 hw_channels=9 voice_processing=on buffers>0 outcome=ok")
     }
 
     @Test func silentMonoVPRestartsPlainInSameSessionAndLease() throws {
@@ -173,17 +173,18 @@ struct H1VoiceProcessingFallbackTests {
         #expect(f.lifecycle.beginRecording(at: 0))
         let lease = try #require(f.recorder.currentLease)
         let epoch = f.lifecycle.epoch
-        try f.tick(to: 1.99)
+        try f.tick(to: 0.99)
         #expect(f.recorder.stats.voiceProcessing == "on" && f.failure == nil)
-        try f.tick(to: 2)
+        try f.tick(to: 1)
         #expect(f.recorder.stats.voiceProcessing == "fallback" && f.failure == nil)
-        #expect(f.events == ["make_vpio", "configure_vpio", "read_channels", "start_vpio", "make_halout", "dispose_vpio", "start_halout"])
-        // No buffer until after lifecycle's 3 s deadline: it must defer to recorder health.
-        try f.tick(to: 3.1)
+        #expect(f.events == ["make_vpio", "configure_vpio", "start_vpio", "make_halout", "dispose_vpio", "start_halout"])
+        // The plain fallback receives a buffer within its own health window.
+        try f.tick(to: 2.9)
         #expect(f.failure == nil && f.starts == 1 && f.stops == 0)
         #expect(f.lifecycle.warmup.phase == .warming)
-        for step in 32...60 { try f.tick(to: Double(step) / 10, deliver: true) }
-        #expect(f.kept == 29 * 2_400 && f.lifecycle.warmup.phase == .live)
+        try f.tick(to: 2.95, deliver: true)
+        for step in 30...57 { try f.tick(to: Double(step) / 10, deliver: true) }
+        #expect(f.kept == 28 * 2_400 + 1_200 && f.lifecycle.warmup.phase == .live)  // 2.90→2.95 = half a 0.1 s buffer
         #expect(f.recorder.currentLease === lease && f.lifecycle.epoch === epoch)
         #expect(f.failure == nil && f.lifecycleFailures == 0)
         print("H1 GREEN vp_requested=1 hw_channels=1 no_buffer_window_elapsed=1 fallback=no_input buffers>0 outcome=ok")
@@ -223,14 +224,14 @@ struct H1VoiceProcessingFallbackTests {
         let f = RecorderFixture()
         defer { f.lifecycle.end(.cancel) }
         #expect(f.lifecycle.beginRecording(at: 0))
-        try f.tick(to: 2)
+        try f.tick(to: 1)
         #expect(f.recorder.stats.voiceProcessing == "fallback" && f.failure == nil)
-        try f.tick(to: 3.99)
+        try f.tick(to: 2.99)
         #expect(f.failure == nil && f.starts == 1 && f.stops == 0)
-        try f.tick(to: 4)
+        try f.tick(to: 3)
         let failure = try #require(f.failure)
         #expect(failure.reason == .micDead && failure.health == .noInput)
-        #expect(failure.durationSeconds == 4 && failure.framesKept == 0)
+        #expect(failure.durationSeconds == 3 && failure.framesKept == 0)
         #expect(f.events.filter { $0 == "start_halout" }.count == 1)
         print("H1 CONTROL plain_capture_also_silent outcome=mic_dead")
     }

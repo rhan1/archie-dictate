@@ -262,6 +262,7 @@ public final class AudioRecorder: CaptureEngine {
     private var voiceProcessingFallbackPending = false
     /// 1.29.21 (Item 1): when the health clock abandons the eligible VP attempt (nil: none pending). Under `lock`.
     private var voiceProcessingDeadline: TimeInterval?
+    private var voiceProcessingBufferDeadline: TimeInterval?
     // v1.8 L3: one recovery episode per dictation, across engine replacements (state under `lock`).
     private var episode = BluetoothRecoveryEpisode(bluetooth: false)
     /// v1.10 (L1): this dictation's engine operations and the hands-off window (state under `lock`).
@@ -1766,23 +1767,29 @@ public final class AudioRecorder: CaptureEngine {
             lock.withLock { stats.voiceProcessing = "unavailable" }
             return try make(.halout).start()
         }
-        lock.withLock { voiceProcessingDeadline = eligible ? now() + CaptureVoiceProcessing.startBound : nil }
+        lock.withLock { voiceProcessingDeadline = eligible ? now() + CaptureVoiceProcessing.startBound : nil; voiceProcessingBufferDeadline = nil }
         let state = try CaptureVoiceProcessing.start(requested: requested, builtin: input == .builtin,
             bluetooth: bluetooth, make: make, note: note, stateChanged: { state in
                 self.lock.withLock {
+                    guard self.engineEpoch === epoch else { return }
                     self.stats.voiceProcessing = state.rawValue
                     if state == .fallback { self.voiceProcessingFallbackPending = true }
                 }
-            }, settle: { self.lock.withLock {
+            }, settle: { adopted in try self.lock.withLock {
+                guard self.engineEpoch === epoch else { throw CancellationError() }
                 defer { self.voiceProcessingDeadline = nil }
+                if adopted {
+                    self.stats.voiceProcessing = "on"; self.stats.voiceProcessingGivenUp = false
+                    self.voiceProcessingBufferDeadline = now() + CaptureVoiceProcessing.startBound; self.feed.restartInputHealth(at: now())
+                }
                 return self.voiceProcessingDeadline != nil
             } })
         lock.withLock {
             if engineEpoch === epoch {
                 if stats.voiceProcessing == "fallback" { feed.restartInputHealth(at: now()) }
+                if eligible, state == .unavailable { stats.voiceProcessingGivenUp = true }
                 voiceProcessingFallbackPending = false
             }
-            if eligible, state == .unavailable { stats.voiceProcessingGivenUp = true }
         }
     }
 
@@ -1822,10 +1829,9 @@ public final class AudioRecorder: CaptureEngine {
 
     private func makeCaptureInputUnit(_ mode: CaptureVoiceProcessing.Unit) throws -> CaptureInputUnit {
         if mode == .vpio {
+            var vpFormat: AVAudioFormat?
             return CaptureInputUnit(start: {
-                // VPIO owns its rate/layout. A nil tap accepts its output;
-                // consume converts every buffer to 24 kHz mono as before.
-                do { try self.installConvertingTapAndStart(reconcilingStaleOutput: false) }
+                do { try self.installConvertingTapAndStart(reconcilingStaleOutput: false, vpFormat: vpFormat) }
                 catch { throw CaptureVoiceProcessing.Refusal(reason: "start_refused", code: (error as NSError).code) }
             }, dispose: {
                 self.teardownEngine()
@@ -1841,7 +1847,9 @@ public final class AudioRecorder: CaptureEngine {
                         }
                         // 1.29.14: wire VPIO's output (mixer → output) before start, so a host speech player
                         // joins this unit's echo reference without re-wiring a running graph.
-                        _ = try self.requireEngine().mainMixerNode
+                        let engine = try self.requireEngine(), rate = [input.outputFormat(forBus: 0).sampleRate, engine.outputNode.outputFormat(forBus: 0).sampleRate].first { $0 > 0 } ?? 48_000
+                        guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1) else { throw CaptureVoiceProcessing.Refusal(reason: "enable_refused") }
+                        vpFormat = format; engine.connect(engine.mainMixerNode, to: engine.outputNode, format: format)
                     }
                 } catch {
                     throw CaptureVoiceProcessing.Refusal(reason: "enable_refused")
@@ -1956,7 +1964,7 @@ public final class AudioRecorder: CaptureEngine {
     /// format and verify the node's output before prepare/start. Equal formats keep `nil`.
     /// Invalid hardware (0 Hz / 0 channels) throws dictate.in_place_format code 1 before native start; on a dictation
     /// retap this becomes config_retap_error → .failed → the same restart request previously made for -10868.
-    private func installConvertingTapAndStart(reconcilingStaleOutput: Bool? = nil) throws {
+    private func installConvertingTapAndStart(reconcilingStaleOutput: Bool? = nil, vpFormat: AVAudioFormat? = nil) throws {
         let reconciling = reconcilingStaleOutput ?? mayReconcileStaleOutput()
         let native = engineNative                  // 1.29: this recorder's AVAudioEngine (or the offline seam's fake)
         try captureObjC {
@@ -1965,7 +1973,7 @@ public final class AudioRecorder: CaptureEngine {
             if mismatch {
                 AppController.note("bt_reattach_converted=1 hw=\(Int(hardware.sampleRate))Hz/\(hardware.channelCount)ch out=\(Int(output.sampleRate))Hz/\(output.channelCount)ch")
             }
-            var requested: AVAudioFormat?
+            var requested: AVAudioFormat? = vpFormat
             // T5-h: on every eligible plain stopped graph the hardware is validated BEFORE tap/prepare/start, independently
             // of equality (an equal 0 Hz / 0 ch pair is as unusable as a mismatched one). VALID equal formats keep the nil tap.
             if reconciling {
@@ -1982,7 +1990,7 @@ public final class AudioRecorder: CaptureEngine {
             try native.installTap(requested) { [weak self] buffer, time in
                 self?.consume(buffer, time: time, epoch: token)
             }
-            if let requested {
+            if let requested, reconciling {
                 let after = try native.formats().output
                 noteRetap("bt_reattach_reformatted=1 hw=\(Int(requested.sampleRate))Hz/\(requested.channelCount)ch out_before=\(Int(output.sampleRate))Hz/\(output.channelCount)ch out_after=\(Int(after.sampleRate))Hz/\(after.channelCount)ch")
                 guard after.sampleRate == requested.sampleRate, after.channelCount == requested.channelCount else {
@@ -2323,9 +2331,8 @@ public final class AudioRecorder: CaptureEngine {
     /// Called under the recorder lock by both the independent health clock and offline fixtures.
     private func inputHealthTickLocked(at now: TimeInterval) -> (CaptureFeed.TickOutput, Bool) {
         if voiceProcessingFallbackPending { return (CaptureFeed.TickOutput(), false) }
-        if CaptureVoiceProcessing.firstBufferExpired(
-            state: CaptureVoiceProcessing.State(rawValue: stats.voiceProcessing) ?? .off,
-            receivedBuffer: stats.firstBufferMs != nil, health: feed.health, at: now) {
+        if stats.voiceProcessing == "on", let deadline = voiceProcessingBufferDeadline, stats.firstBufferMs == nil, now >= deadline {
+            voiceProcessingBufferDeadline = nil
             voiceProcessingFallbackPending = true
             // Reject late callbacks from the graph we just decided to discard.
             tapEpoch = CaptureEpoch()
@@ -2333,7 +2340,7 @@ public final class AudioRecorder: CaptureEngine {
         }
         var out = feed.tick(at: now)
         if let deadline = voiceProcessingDeadline, now >= deadline {
-            // 1.29.21 (Item 1): the attempt's one verdict; its late result is disposed by `settle` (the built-in carries).
+            // The built-in carries while the start remains in flight; a late success can still take over.
             voiceProcessingDeadline = nil
             stats.voiceProcessing = "unavailable"
             stats.voiceProcessingGivenUp = true
@@ -2459,6 +2466,7 @@ public final class AudioRecorder: CaptureEngine {
         engineEpoch = CaptureEpoch()
         voiceProcessingFallbackPending = false
         voiceProcessingDeadline = nil
+        voiceProcessingBufferDeadline = nil
         verifying = nil
         lifecycleAttemptPending = false
         tapEpoch = CaptureEpoch()

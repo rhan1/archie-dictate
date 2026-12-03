@@ -1492,6 +1492,7 @@ public final class AppController {
         if let session {
             noteSessionEnd(id: session.id, stats: session.stats ?? recorder.stats, outcome: entry.outcome.label, entry: entry)
         }
+        Self.note("summary: " + entry.formatted())
         guard let fallback else { DictationLog.append(entry, to: paths.logURL); return }
         // DictateCore's line is unchanged; quota adds only its agreed label.
         do {

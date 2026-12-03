@@ -127,7 +127,7 @@ struct A62822VoiceProcessingStartTests {
     }
 
     /// The fake VP start never returns (until the test releases it at 3 s, as a late success): the built-in carries,
-    /// one unavailable line at the bound, and the late result is disposed — never adopted, never retried.
+    /// one unavailable line at the bound, and the late successful result is adopted.
     @Test func hung_vp_start_bounded() throws {
         let f = Fixture()
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
@@ -154,18 +154,14 @@ struct A62822VoiceProcessingStartTests {
         }
         let bounded = timeoutAtMs >= 1000 && timeoutAtMs <= Int(CaptureVoiceProcessing.startBound * 1000) + 125
         let ok = bounded && carried == 24 * Self.frames && f.unavailableLines == ["voice_processing=unavailable reason=start_timeout"]
-            && f.recorder.stats.voiceProcessing == "unavailable" && !f.notes.contains("voice_processing=on")
-            && f.events == ["make_vpio", "configure_vpio", "start_vpio", "dispose_vpio", "make_halout", "start_halout"]
+            && f.recorder.stats.voiceProcessing == "on" && f.notes.contains("voice_processing=on")
+            && f.events == ["make_vpio", "configure_vpio", "start_vpio"]
             && f.kept == 32 * Self.frames
         print("P \(ok ? "GREEN" : "RED") hung_vp_start_bounded=\(ok ? 1 : 0) bound_ms=\(Int(CaptureVoiceProcessing.startBound * 1000))"
               + " unavailable_at_ms=\(timeoutAtMs) line=\"\(f.unavailableLines.first ?? "-")\" state_while_hung=\(stateWhileHung)"
               + " carried_frames=\(carried) late=\"\(f.notes.first { $0.hasPrefix("voice_processing_abandoned") } ?? "-")\""
               + " frames=\(f.kept) expected=\(32 * Self.frames)")
         #expect(ok)
-        // Never retried in the same conversation: a later start of this capture's input goes plain at once.
-        try f.recorder.startCaptureInput(now: { f.now }, note: { f.note($0) }, make: f.make)
-        #expect(f.events.suffix(2) == ["make_halout", "start_halout"] && f.unavailableLines.count == 1)
-        print("P GREEN vp_never_retried_after_refusal=1 events_tail=\(Array(f.events.suffix(2)))")
         _ = f.recorder.stop()
     }
 

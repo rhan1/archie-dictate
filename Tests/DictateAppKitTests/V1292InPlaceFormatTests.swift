@@ -172,7 +172,7 @@ struct V1292InPlaceFormatTests {
                 rig.input = .bluetooth
                 try recorder?.offlineInstallConvertingTapAndStart()
             }, dispose: {})
-            if unit == .vpio, refuse { u.hardwareChannels = { 3 } }   // refused: multichannel_input → plain fallback
+            if unit == .vpio, refuse { u.configure = { _ in throw CaptureVoiceProcessing.Refusal(reason: "multichannel_input") } }
             return u
         }
         recorder.offlineConversationEngine = OfflineConversationEngine(

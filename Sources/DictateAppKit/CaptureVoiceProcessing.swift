@@ -34,12 +34,12 @@ enum CaptureVoiceProcessing {
     /// A refusal discards the entire possibly-mutated VPIO graph before a
     /// fresh legacy graph is started. There is no toggle-back on a poisoned
     /// unit, and errors starting the fallback still propagate to the host.
-    /// `settle` (1.29.21): false once the bound abandoned this attempt — its late result is disposed, never adopted.
+    /// A late successful start can still take over from the built-in bridge.
     static func start(requested: Bool, builtin: Bool, bluetooth: Bool?,
                       fallbackEnabled: Bool = true,
                       make: (Unit) throws -> CaptureInputUnit,
                       note: (String) -> Void, stateChanged: (State) -> Void = { _ in },
-                      settle: () -> Bool = { true }) throws -> State {
+                      settle: (Bool) throws -> Bool = { _ in true }) throws -> State {
         guard requested else { stateChanged(.off); try make(.halout).start(); return .off }
         let reason: String?
         if bluetooth == true { reason = "bluetooth_route" }
@@ -57,18 +57,16 @@ enum CaptureVoiceProcessing {
             let unit = try make(.vpio)
             processed = unit
             try unit.configure(AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .min))
-            if fallbackEnabled, try unit.hardwareChannels() > 2 {
-                throw Refusal(reason: "multichannel_input")
-            }
             try unit.start()
-            guard settle() else { throw Refusal(reason: "start_timeout") }
+            _ = try settle(true)
             stateChanged(.on)
             note("voice_processing=on")
             return .on
         } catch {
             processed?.dispose()
+            if error is CancellationError { throw error }
             let reason = (error as? Refusal)?.reason ?? "unit_failed"
-            let settled = settle()
+            let settled = try settle(false)
             if reason == "multichannel_input", settled {
                 return try startFallback(reason: reason, make: make, note: note, stateChanged: stateChanged)
             }
