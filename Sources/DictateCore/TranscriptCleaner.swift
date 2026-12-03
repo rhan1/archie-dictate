@@ -68,7 +68,7 @@ public struct TranscriptCleaner: Sendable {
     """#
 
     public var onGroqRateLimit: (@Sendable (GroqRateLimit) -> Void)?
-    public let transport: HTTPTransport
+    public var transport: HTTPTransport   // 62.8.24: var -- the network retry takes a fresh session
     /// Groq cleanup with a local Ollama fallback.
     public let endpoint: URL
     public let model: String

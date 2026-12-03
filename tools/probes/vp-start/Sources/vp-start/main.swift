@@ -1,7 +1,7 @@
 import AVFoundation
 import Foundation
 
-// vp-start --graph base|fixed   (architect only: opens the default input/output with voice processing; plays NOTHING)
+// vp-start --graph base|fixed [--no-channel-guard]   (architect only: opens the default input/output with voice processing; plays NOTHING)
 // Prints exactly one line and exits 0 (started) or 1 (refused):
 // VP_PROBE result=<started|refused> err=<code|-> in_fmt=<rate/ch> out_fmt=<rate/ch> first_buffer_ms=<n|-> init_ms=<n>
 // Order = DictateKit's conversation VP start (graph code in Graph.swift): graph (enable + client formats) → minimum ducking → the >2-channel
@@ -11,7 +11,7 @@ let t0 = ProcessInfo.processInfo.systemUptime
 let args = CommandLine.arguments
 let value = args.firstIndex(of: "--graph").flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil } ?? "fixed"
 guard let graph = VoiceProcessingGraph(rawValue: value) else {
-    FileHandle.standardError.write(Data("usage: vp-start --graph base|fixed\n".utf8))
+    FileHandle.standardError.write(Data("usage: vp-start --graph base|fixed [--no-channel-guard]\n".utf8))
     exit(2)
 }
 func show(_ format: AVAudioFormat?) -> String {
@@ -36,7 +36,7 @@ do {
         let input = engine.inputNode
         input.voiceProcessingOtherAudioDuckingConfiguration =
             AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .min)
-        if input.inputFormat(forBus: 0).channelCount > 2 {    // CaptureVoiceProcessing.start's multichannel refusal
+        if !args.contains("--no-channel-guard"), input.inputFormat(forBus: 0).channelCount > 2 {
             err = "multichannel_input"
             return
         }

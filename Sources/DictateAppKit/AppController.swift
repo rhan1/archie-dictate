@@ -1056,7 +1056,7 @@ public final class AppController {
                         }
                     }
                     // v1.28 FR3-C: a short sentence-final answer the cleaner dropped is put back (model-independent).
-                    if let cleaned = pipeline.text, cleaned != raw {
+                    if let cleaned = pipeline.text, cleaned != raw, pipeline.cleanup?.hasPrefix("skipped:") != true {
                         let tail = TranscriptCleaner.restoreShortTail(raw: raw, cleaned: cleaned)
                         if tail.restored {
                             pipeline.text = tail.text
@@ -1250,7 +1250,7 @@ public final class AppController {
 
     static func cleanUp(_ raw: String, groq: TranscriptCleaner, local: TranscriptCleaner, forceLocal: Bool = false) async
         -> (text: String, label: String, model: String, stats: TranscriptCleaner.Stats?, calls: Int) {
-        var calls = 0
+        var calls = 0, groqReason = "error"
         if !forceLocal {
             do {
                 calls += 1
@@ -1270,19 +1270,35 @@ public final class AppController {
                 retryGroq.reloadVocabularyFromHints = groq.reloadVocabularyFromHints
                 retryGroq.timeoutInterval = groq.timeoutInterval
                 calls += 1
+                groqReason = "client_429"
                 if let (text, stats) = try? await retryGroq.cleanWithStats(raw) {
                     return (text, "cleanup_model_fallback=\(TranscriptCleaner.retryModelLogName)", TranscriptCleaner.retryModel, stats, calls)
                 }
-            } catch TranscriptionError.network {
-                // M2 (2026-10-17 00:43 `network_-1004`): one Groq retry, bounded to
-                // `cleanupNetworkRetrySeconds`, before the local model / raw fallback. No backoff wait.
-                var retry = groq
-                retry.timeoutInterval = min(groq.timeoutInterval, Self.cleanupNetworkRetrySeconds)
-                calls += 1
-                if let (text, stats) = try? await retry.cleanWithStats(raw) { return (text, "ok", groq.model, stats, calls) }
-            } catch {}
+            } catch {
+                groqReason = (error as? TranscriptionError)?.logReason ?? "error"
+                if case .network? = error as? TranscriptionError {
+                    // M2 (2026-10-17 00:43 `network_-1004`): one Groq retry, bounded to `cleanupNetworkRetrySeconds`,
+                    // before the local model / raw fallback. 62.8.24: on a FRESH connection (a new session).
+                    var retry = groq
+                    if groq.transport is URLSessionTransport { retry.transport = URLSessionTransport(timeout: Self.cleanupNetworkRetrySeconds) }
+                    retry.timeoutInterval = min(groq.timeoutInterval, Self.cleanupNetworkRetrySeconds)
+                    calls += 1
+                    do { let (text, stats) = try await retry.cleanWithStats(raw); return (text, "ok", groq.model, stats, calls) }
+                    catch { groqReason = (error as? TranscriptionError)?.logReason ?? "error" }
+                }
+            }
         }
         if Task.isCancelled { return (raw, "skipped:cancelled", groq.model, nil, max(1, calls)) }
+        // 62.8.24 (12-03 report): the local model only if its server answered a cheap check (cached 60 s);
+        // a failed clean-up still drops standalone uh/um (`fillers_removed=`), never pastes them.
+        let reachable: Bool
+        if forceLocal { reachable = true }
+        else if let probe = Self.localReachableOverride { reachable = await probe() }
+        else { reachable = local.transport is URLSessionTransport ? await localReach.check(local.endpoint) : true }
+        if !reachable {
+            let plain = FillerPass.drop(raw)
+            return (plain.text, "skipped:\(groqReason) fillers_removed=\(plain.removed)", groq.model, nil, max(1, calls))
+        }
         let deadline = max(2.5, 0.8 + Double(raw.count) / 4 / 45)
         let localTransport: HTTPTransport = local.transport is URLSessionTransport ? URLSessionTransport(timeout: deadline) : local.transport
         var timedLocal = TranscriptCleaner(transport: localTransport, endpoint: local.endpoint,
@@ -1294,9 +1310,27 @@ public final class AppController {
             let (text, stats) = try await timedLocal.cleanWithStats(raw)
             return (text, "fallback_local", local.model, stats, forceLocal ? 1 : calls + 1)
         } catch TranscriptionError.rejected(let reason) {
-            return (raw, "rejected:\(reason)", local.model, nil, forceLocal ? 1 : calls + 1)
+            let plain = FillerPass.drop(raw)   // fix pass (Codex read 4): a rejected local answer is a failed clean-up too
+            return (plain.text, "rejected:\(reason) fillers_removed=\(plain.removed)", local.model, nil, forceLocal ? 1 : calls + 1)
         } catch {
-            return (raw, "skipped:\((error as? TranscriptionError)?.logReason ?? "error")", local.model, nil, forceLocal ? 1 : calls + 1)
+            let plain = FillerPass.drop(raw)
+            return (plain.text, "skipped:\((error as? TranscriptionError)?.logReason ?? "error") fillers_removed=\(plain.removed)", local.model, nil, forceLocal ? 1 : calls + 1)
+        }
+    }
+
+    /// Test seam for the local server check (nil = the real cached check).
+    @TaskLocal static var localReachableOverride: (@Sendable () async -> Bool)?
+    private static let localReach = LocalReachability()
+    private actor LocalReachability {
+        private var checked: (at: Date, ok: Bool)?
+        func check(_ endpoint: URL) async -> Bool {
+            // A yes holds 60 s, a no only 5 s (fix pass, Fable read 3): Ollama may just be starting.
+            if let checked, Date().timeIntervalSince(checked.at) < (checked.ok ? 60 : 5) { return checked.ok }
+            var request = URLRequest(url: URL(string: "/api/tags", relativeTo: endpoint)?.absoluteURL ?? endpoint)
+            request.timeoutInterval = 0.3
+            let ok = (try? await URLSession.shared.data(for: request)) != nil   // any HTTP answer
+            if !Task.isCancelled { checked = (Date(), ok) }
+            return ok
         }
     }
 
