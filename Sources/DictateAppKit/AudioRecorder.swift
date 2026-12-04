@@ -190,6 +190,12 @@ public final class AudioRecorder: CaptureEngine {
         set { lock.withLock { captureKind = newValue } }
     }
     private var captureKind: CaptureKind = .dictation
+    private var voiceProcessingStartInFlight = false
+    private var abandonedVoiceProcessingStartValue = false
+    public private(set) var abandonedVoiceProcessingStart: Bool {
+        get { lock.withLock { abandonedVoiceProcessingStartValue } }
+        set { lock.withLock { abandonedVoiceProcessingStartValue = newValue } }
+    }
     public private(set) var stats = CaptureStats()
     /// Called on the main queue when the first headset buffer arrives after `start()`
     /// (a Bluetooth headset can take ~1.6 s to deliver it).
@@ -1769,7 +1775,21 @@ public final class AudioRecorder: CaptureEngine {
         }
         lock.withLock { voiceProcessingDeadline = eligible ? now() + CaptureVoiceProcessing.startBound : nil; voiceProcessingBufferDeadline = nil }
         let state = try CaptureVoiceProcessing.start(requested: requested, builtin: input == .builtin,
-            bluetooth: bluetooth, make: make, note: note, stateChanged: { state in
+            bluetooth: bluetooth, make: { mode in
+                var unit = try make(mode)
+                if mode == .vpio {
+                    let start = unit.start
+                    unit.start = {
+                        try self.lock.withLock {
+                            guard self.engineEpoch === epoch else { throw CancellationError() }
+                            self.voiceProcessingStartInFlight = true
+                        }
+                        defer { self.lock.withLock { self.voiceProcessingStartInFlight = false } }
+                        try start()
+                    }
+                }
+                return unit
+            }, note: note, stateChanged: { state in
                 self.lock.withLock {
                     guard self.engineEpoch === epoch else { return }
                     self.stats.voiceProcessing = state.rawValue
@@ -2246,6 +2266,14 @@ public final class AudioRecorder: CaptureEngine {
         }
         // Do not probe a graph while its fallback device is still settling.
         if lock.withLock({ engineEpoch !== epoch || voiceProcessingFallbackPending || routeApplying || routeGeneration != appliedRouteGeneration }) { return }
+        let inFlight: (Bool, String?) = lock.withLock {
+            guard engineEpoch === epoch, voiceProcessingStartInFlight else { return (false, nil) }
+            return (true, voiceProcessingStartTimeoutLocked(at: ProcessInfo.processInfo.systemUptime))
+        }
+        if inFlight.0 {
+            if let note = inFlight.1 { AppController.note(note) }
+            return
+        }
         let unit: BuiltinCapture? = lock.withLock { builtinActive && engineEpoch === epoch ? builtin : nil }
         // Device read-back every tick (L1): a mismatch marks the built-in dead, never ignored.
         let check = unit?.deviceCheck()
@@ -2339,14 +2367,16 @@ public final class AudioRecorder: CaptureEngine {
             return (CaptureFeed.TickOutput(), true)
         }
         var out = feed.tick(at: now)
-        if let deadline = voiceProcessingDeadline, now >= deadline {
-            // The built-in carries while the start remains in flight; a late success can still take over.
-            voiceProcessingDeadline = nil
-            stats.voiceProcessing = "unavailable"
-            stats.voiceProcessingGivenUp = true
-            out.notes.append("voice_processing=unavailable reason=start_timeout")
-        }
+        if let note = voiceProcessingStartTimeoutLocked(at: now) { out.notes.append(note) }
         return (out, false)
+    }
+
+    private func voiceProcessingStartTimeoutLocked(at now: TimeInterval) -> String? {
+        guard let deadline = voiceProcessingDeadline, now >= deadline else { return nil }
+        voiceProcessingDeadline = nil
+        stats.voiceProcessing = "unavailable"
+        stats.voiceProcessingGivenUp = true
+        return "voice_processing=unavailable reason=start_timeout"
     }
 
     /// Runs on the engine executor, with the same epoch, lease and accumulated PCM.
@@ -2435,6 +2465,8 @@ public final class AudioRecorder: CaptureEngine {
     /// Count the injected native start through the same operation guard as the live engine.
     func offlineInputStarted(_ start: () throws -> Void) rethrows { try ioOp(.start, start) }
 
+    func offlineHealthTick() { healthTick(epoch: lock.withLock { engineEpoch }) }
+
     func offlineInputHealthTick(at time: TimeInterval,
         now: (() -> TimeInterval)? = nil,
         make: (CaptureVoiceProcessing.Unit) throws -> CaptureInputUnit) throws -> CaptureFeed.TickOutput {
@@ -2461,6 +2493,8 @@ public final class AudioRecorder: CaptureEngine {
         lock.lock()
         let now = ProcessInfo.processInfo.systemUptime
         let stoppedEpoch = engineEpoch
+        let abandonedVPStart = voiceProcessingStartInFlight
+        if abandonedVPStart { abandonedVoiceProcessingStartValue = true }
         flushEpoch = stoppedEpoch
         flushBuiltinTap = builtinBindVerified && !failureReported ? tapEpoch : nil
         engineEpoch = CaptureEpoch()
@@ -2569,6 +2603,10 @@ public final class AudioRecorder: CaptureEngine {
                 AppController.note("lease_released=\(releasing.serial) state=\(state == .released ? "released" : "quarantined") \(releasing.note)")
             }
             releasing.release()
+            if abandonedVPStart {
+                releasing.partReleased(.headset)
+                AppController.note("vp_start_abandoned=1")
+            }
             // A wedged built-in queue never acknowledges: the lease is quarantined, never reused.
             // v1.27 FR1-C: nor does a replaced unit's teardown that never completes — the built-in part is
             // acknowledged only after the current AND every retired queue ran what was queued on it.
