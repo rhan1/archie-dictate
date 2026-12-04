@@ -191,11 +191,10 @@ public final class AudioRecorder: CaptureEngine {
     }
     private var captureKind: CaptureKind = .dictation
     private var voiceProcessingStartInFlight = false
+    private var voiceProcessingStartDeadline: TimeInterval?, voiceProcessingStartEpoch: CaptureEpoch?
     private var abandonedVoiceProcessingStartValue = false
-    public private(set) var abandonedVoiceProcessingStart: Bool {
-        get { lock.withLock { abandonedVoiceProcessingStartValue } }
-        set { lock.withLock { abandonedVoiceProcessingStartValue = newValue } }
-    }
+    /// Sticky for this recorder: a host must retire it after an overdue start is abandoned.
+    public var abandonedVoiceProcessingStart: Bool { lock.withLock { abandonedVoiceProcessingStartValue } }
     public private(set) var stats = CaptureStats()
     /// Called on the main queue when the first headset buffer arrives after `start()`
     /// (a Bluetooth headset can take ~1.6 s to deliver it).
@@ -1773,7 +1772,9 @@ public final class AudioRecorder: CaptureEngine {
             lock.withLock { stats.voiceProcessing = "unavailable" }
             return try make(.halout).start()
         }
-        lock.withLock { voiceProcessingDeadline = eligible ? now() + CaptureVoiceProcessing.startBound : nil; voiceProcessingBufferDeadline = nil }
+        lock.withLock { voiceProcessingDeadline = eligible ? now() + CaptureVoiceProcessing.startBound : nil; voiceProcessingBufferDeadline = nil
+            voiceProcessingStartInFlight = eligible; voiceProcessingStartDeadline = voiceProcessingDeadline; voiceProcessingStartEpoch = epoch }
+        defer { lock.withLock { voiceProcessingStartInFlight = false } }
         let state = try CaptureVoiceProcessing.start(requested: requested, builtin: input == .builtin,
             bluetooth: bluetooth, make: { mode in
                 var unit = try make(mode)
@@ -1782,9 +1783,7 @@ public final class AudioRecorder: CaptureEngine {
                     unit.start = {
                         try self.lock.withLock {
                             guard self.engineEpoch === epoch else { throw CancellationError() }
-                            self.voiceProcessingStartInFlight = true
                         }
-                        defer { self.lock.withLock { self.voiceProcessingStartInFlight = false } }
                         try start()
                     }
                 }
@@ -2270,17 +2269,15 @@ public final class AudioRecorder: CaptureEngine {
             guard engineEpoch === epoch, voiceProcessingStartInFlight else { return (false, nil) }
             return (true, voiceProcessingStartTimeoutLocked(at: ProcessInfo.processInfo.systemUptime))
         }
-        if inFlight.0 {
-            if let note = inFlight.1 { AppController.note(note) }
-            return
-        }
+        if let note = inFlight.1 { AppController.note(note) }
         let unit: BuiltinCapture? = lock.withLock { builtinActive && engineEpoch === epoch ? builtin : nil }
         // Device read-back every tick (L1): a mismatch marks the built-in dead, never ignored.
         let check = unit?.deviceCheck()
         // v1.12 (L2): the headset client's observed IO state (engine or AUHAL unit).
         let probe: (AVAudioEngine?, HeadsetCapture?) = lock.withLock { (engine, headsetUnitActive ? headsetUnit : nil) }
         let headsetRunning: Bool?
-        if offlineConversationEngine != nil, probe.1 == nil {
+        if inFlight.0 { headsetRunning = nil }
+        else if offlineConversationEngine != nil, probe.1 == nil {
             headsetRunning = engineNative.isRunning() ?? false
         } else {
             headsetRunning = probe.1.map { $0.isRunning } ?? probe.0.map { engine in
@@ -2493,8 +2490,7 @@ public final class AudioRecorder: CaptureEngine {
         lock.lock()
         let now = ProcessInfo.processInfo.systemUptime
         let stoppedEpoch = engineEpoch
-        let abandonedVPStart = voiceProcessingStartInFlight
-        if abandonedVPStart { abandonedVoiceProcessingStartValue = true }
+        let vpStartDeadline = voiceProcessingStartInFlight ? voiceProcessingStartDeadline : nil
         flushEpoch = stoppedEpoch
         flushBuiltinTap = builtinBindVerified && !failureReported ? tapEpoch : nil
         engineEpoch = CaptureEpoch()
@@ -2603,9 +2599,16 @@ public final class AudioRecorder: CaptureEngine {
                 AppController.note("lease_released=\(releasing.serial) state=\(state == .released ? "released" : "quarantined") \(releasing.note)")
             }
             releasing.release()
-            if abandonedVPStart {
-                releasing.partReleased(.headset)
-                AppController.note("vp_start_abandoned=1")
+            if let deadline = vpStartDeadline {
+                let abandon = { [self] in
+                    let abandoned = lock.withLock { () -> Bool in
+                        guard voiceProcessingStartInFlight, voiceProcessingStartEpoch === stoppedEpoch else { return false }
+                        abandonedVoiceProcessingStartValue = true; return true
+                    }
+                    if abandoned { AppController.note("vp_start_abandoned=1"); releasing.partReleased(.headset) }
+                }
+                if now >= deadline { abandon() }
+                else { healthQueue.asyncAfter(deadline: .now() + (deadline - now) + 0.05, execute: abandon) }
             }
             // A wedged built-in queue never acknowledges: the lease is quarantined, never reused.
             // v1.27 FR1-C: nor does a replaced unit's teardown that never completes — the built-in part is
