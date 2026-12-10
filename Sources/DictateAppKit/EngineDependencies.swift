@@ -41,5 +41,6 @@ struct EngineDependencies {
     var focusSnapshot: (() -> FocusSnapshot?)? = nil
     /// 1.29.17 M1: the paste destination reader (nil reader = unknown destination, never holds).
     var focusDestination: (() -> FocusDestination?)? = nil
+    var f10Note: ((String) -> Void)? = nil
     var learnerSchedule: ((TimeInterval, @escaping () -> Void) -> Void)? = nil
 }

@@ -100,6 +100,8 @@ public final class AppController {
     private var btEndNotePending = false
     private var foreignHFP = ForeignHFPLatch()
     private var foreignHFPPoll: Timer?
+    nonisolated(unsafe) static var f10LegacyForTesting = false
+    private var destinationReadID = 0
     private var recordingTarget: InsertionTarget?
     /// 1.29.17 M1: the focused window/document when this recording started (read off the main thread).
     private var recordingDestination: FocusDestination?
@@ -725,6 +727,8 @@ public final class AppController {
         else { recordingTarget = Self.frontmostTarget() }
         generation = CaptureEpoch()
         let token = generation
+        destinationReadID += 1
+        let readID = destinationReadID
         recordingDestination = nil
         recordingDestinationPending = dependencies == nil || dependencies?.focusDestination != nil
         if recordingDestinationPending {
@@ -732,7 +736,7 @@ public final class AppController {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let destination = readDestination()
                 DispatchQueue.main.async {
-                    guard let self, self.generation === token else { return }
+                    guard let self, self.generation === token, self.destinationReadID == readID else { return }
                     self.recordingDestination = destination
                     self.recordingDestinationPending = false
                 }
@@ -891,6 +895,29 @@ public final class AppController {
     }
 
     private func endRecording() {
+        if !Self.f10LegacyForTesting {
+            if let dependencies { recordingTarget = dependencies.frontmostTarget() }
+            else { recordingTarget = Self.frontmostTarget() }
+            let targetNote = "paste_target=stop_focus app=\(recordingTarget?.bundleID.isEmpty == false ? recordingTarget!.bundleID : "-")"
+            Self.note(targetNote)
+            dependencies?.f10Note?(targetNote)
+            destinationReadID += 1
+            let readID = destinationReadID
+            let token = generation
+            recordingDestination = nil
+            recordingDestinationPending = dependencies == nil || dependencies?.focusDestination != nil
+            if recordingDestinationPending {
+                let readDestination = focusDestinationReader
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let destination = readDestination()
+                    DispatchQueue.main.async {
+                        guard let self, self.generation === token, self.destinationReadID == readID else { return }
+                        self.recordingDestination = destination
+                        self.recordingDestinationPending = false
+                    }
+                }
+            }
+        }
         if micStarting && !recorder.bridgeHasAudio {
             machine = DictationStateMachine()
             cancelAll()
@@ -1170,11 +1197,13 @@ public final class AppController {
                             let now = self.currentTarget()
                             pasteApp = now?.bundleID ?? ""
                             var decision = InsertionTarget.decide(start: start, now: now)
+                            var moved = decision == .hold
                             if decision == .paste, startPending {
                                 decision = .hold
                                 AppController.note("insertion_hold=destination_unresolved")
                             } else if decision == .paste, startDestination != nil, self.focusDestinationReader()?.moved(from: startDestination) == true {
                                 decision = .hold
+                                moved = true
                                 AppController.note("insertion_hold=destination_changed")
                             }
                             switch decision {
@@ -1185,6 +1214,10 @@ public final class AppController {
                                 self.traceFocus("pasting")
                                 return true
                             case .hold:
+                                if moved && !AppController.f10LegacyForTesting {
+                                    AppController.note("held_reason=moved_after_stop")
+                                    self.dependencies?.f10Note?("held_reason=moved_after_stop")
+                                }
                                 self.inserter.pasteboard.clearContents()   // NSPasteboard.general live; a test's own board
                                 self.inserter.pasteboard.setString(text, forType: .string)
                                 return false
