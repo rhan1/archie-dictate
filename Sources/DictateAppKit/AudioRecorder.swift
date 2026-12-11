@@ -21,7 +21,6 @@ public enum ConversationCaptureState: Sendable, Equatable {
 public final class AudioRecorder: CaptureEngine {
     /// Set before capture. Dictation retains its historical full recording by default.
     public var retainsCapturedSamples = true
-    public var conversationVoiceProcessingEnabled = true
     public var onConversationCaptureState: ((ConversationCaptureState) -> Void)? {
         get { lock.withLock { conversationStateHandler } }
         set { lock.withLock { conversationStateHandler = newValue } }
@@ -114,8 +113,6 @@ public final class AudioRecorder: CaptureEngine {
         public var device = ""
         public var startFormat = ""
         public var voiceProcessing = "off"
-        /// 1.29.21 (archie-62822 Item 1): this capture's VP attempt was refused or abandoned; it is never retried.
-        var voiceProcessingGivenUp = false
         public var engineStartMs = 0
         public var firstBufferMs: Int?
         public var formatChanges = 0
@@ -183,18 +180,12 @@ public final class AudioRecorder: CaptureEngine {
             return line + " \(ioOps) \(ioHeld) \(carrierFrames) \(lease) \(instrumentation) \(startupFields)"
         }
     }
-    /// Set by a host before `startAsync`. Conversation requests Apple AEC on a
-    /// built-in, non-Bluetooth route. Dictation keeps its existing levels and IO.
+    /// Set by a host before `startAsync`. Both dictation and conversation use the plain capture path.
     public var kind: CaptureKind {
         get { lock.withLock { captureKind } }
         set { lock.withLock { captureKind = newValue } }
     }
     private var captureKind: CaptureKind = .dictation
-    private var voiceProcessingStartInFlight = false
-    private var voiceProcessingStartDeadline: TimeInterval?, voiceProcessingStartEpoch: CaptureEpoch?
-    private var abandonedVoiceProcessingStartValue = false
-    /// Sticky for this recorder: a host must retire it after an overdue start is abandoned.
-    public var abandonedVoiceProcessingStart: Bool { lock.withLock { abandonedVoiceProcessingStartValue } }
     public private(set) var stats = CaptureStats()
     /// Called on the main queue when the first headset buffer arrives after `start()`
     /// (a Bluetooth headset can take ~1.6 s to deliver it).
@@ -263,11 +254,6 @@ public final class AudioRecorder: CaptureEngine {
     // v1.8 L2: the health clock (never driven by tap callbacks).
     private let healthQueue = DispatchQueue(label: "dictate.capture.health")
     private var healthTimer: DispatchSourceTimer?
-    // H1: one same-session VP → plain replacement; health pauses while it is on the executor.
-    private var voiceProcessingFallbackPending = false
-    /// 1.29.21 (Item 1): when the health clock abandons the eligible VP attempt (nil: none pending). Under `lock`.
-    private var voiceProcessingDeadline: TimeInterval?
-    private var voiceProcessingBufferDeadline: TimeInterval?
     // v1.8 L3: one recovery episode per dictation, across engine replacements (state under `lock`).
     private var episode = BluetoothRecoveryEpisode(bluetooth: false)
     /// v1.10 (L1): this dictation's engine operations and the hands-off window (state under `lock`).
@@ -358,11 +344,6 @@ public final class AudioRecorder: CaptureEngine {
         guard lock.withLock({ !bridgeConfigured }) else { return }
         let eligibility = device == .default ? route.eligibility() : nil
         let bluetooth = eligibility?.0 == .bluetooth
-        // 1.29.21 (archie-62822 Item 1): a VP-eligible conversation on the Mac mic is carried by the built-in unit while
-        // the engine attempts voice processing (refused, hung or up). Headset routes and dictation never get here.
-        // (Read before `start` resets stats: never gate on this capture's VP verdict here.)
-        let voiceProcessing = eligibility?.0 == .builtin && kind == .conversation && conversationVoiceProcessingEnabled
-            && route.outputIsBluetooth() == false
         let startupPolicy = Self.startupPolicy(initialStart: initialStart, bluetooth: bluetooth)
         let headset = bluetooth ? route.defaultInput() : nil
         let headsetUID = headset.flatMap(route.uid)
@@ -394,7 +375,7 @@ public final class AudioRecorder: CaptureEngine {
             }
             bridgeConfigured = true
             feed.start(defaultInput: eligibility?.0 ?? .other, hasBuiltin: eligibility?.1 ?? false, epoch: epoch,
-                       startupPolicy: startupPolicy, voiceProcessing: voiceProcessing)
+                       startupPolicy: startupPolicy)
             episode = BluetoothRecoveryEpisode(bluetooth: bluetooth)
             ioGuard = HeadsetIOGuard(bluetooth: bluetooth, warmRoute: warmRoute, transientRoute: startRoute == .transient)
             if warmRoute { feed.setWarmRoute() }
@@ -424,7 +405,6 @@ public final class AudioRecorder: CaptureEngine {
             if let reason { AppController.note("bridge_src=none reason=\(reason)") }
             return
         }
-        if voiceProcessing { AppController.note("bridge_src=builtin reason=vp_start") }   // fix pass: before its first frame
         let ready = startBuiltin(unit, epoch: epoch, queue: lock.withLock { builtinQueue })
         _ = ready.wait(timeout: .now() + Self.builtinSetupWait)
     }
@@ -641,15 +621,13 @@ public final class AudioRecorder: CaptureEngine {
         } else {
             teardownEngine()
         }
-        let keepsVoiceProcessing = plan?.inPlace == true
         let freshEpoch = CaptureEpoch()
         try lock.withLock {
             guard engineEpoch === oldEpoch, lease?.isActive == true else { throw CancellationError() }
             engineEpoch = freshEpoch
             leaseEpoch = freshEpoch // same physical broker token; only callback epoch changes
             bridgeConfigured = false
-            // 1.29: an in-place restart keeps the engine, so its voice-processing verdict is still the truth.
-            if !keepsVoiceProcessing { stats.voiceProcessing = "off" }
+            stats.voiceProcessing = "off"
             stats.firstBufferMs = nil
             pendingPCM.removeAll(keepingCapacity: true)
             delivery.discardPending()
@@ -690,7 +668,7 @@ public final class AudioRecorder: CaptureEngine {
                 } catch {
                     applying.fallBack(reason: "in_place_failed", error: error)
                     teardownEngine()                      // removes the partial tap and drops the engine
-                    lock.withLock { if engineEpoch === freshEpoch { stats.voiceProcessing = "off" } }   // re-evaluated below
+                    lock.withLock { if engineEpoch === freshEpoch { stats.voiceProcessing = "off" } }
                     noteConversationApply(applying.note)
                     try rebuildEngineAndStart()
                 }
@@ -1201,11 +1179,6 @@ public final class AudioRecorder: CaptureEngine {
         let (epoch, bluetooth, builtinCarries) = lock.withLock {
             (engineEpoch, bridgeConfigured && episode.bluetooth, feed.health.status(.builtin, at: now) == .healthy)
         }
-        // H1: health owns the first-buffer deadline for VP and its plain fallback. The
-        // lifecycle must not stop the session or acquire a new lease at its 3 s deadline.
-        if path == .firstBuffer, lock.withLock({
-            stats.voiceProcessing == "on" || stats.voiceProcessing == "fallback" || voiceProcessingFallbackPending
-        }) { return .skip }
         guard bluetooth else { return .proceed(after: 0) }
         // BT1: the default input left the headset and the built-in carries: nothing re-opens the old device.
         if lock.withLock({ inputMoved }) { return .skip }
@@ -1743,76 +1716,18 @@ public final class AudioRecorder: CaptureEngine {
         }
     }
 
-    /// 1.29.14 (Archie 62.8.5 speaker talk-over): the running conversation engine while its voice processing
-    /// is ON, else nil. A host player attached to its main mixer renders through the SAME VPIO unit, so that
-    /// sound is the echo reference VPIO cancels from this capture; another engine's output never is.
-    public func voiceProcessedOutputEngine() -> AVAudioEngine? {
-        lock.withLock { stats.voiceProcessing == "on" ? engine : nil }.flatMap { $0.isRunning ? $0 : nil }
-    }
-
     private func requireEngine() throws -> AVAudioEngine {
         guard let engine else { throw RecorderError.noInput }
         return engine
     }
 
-    /// Shared by the real start/recovery paths and the offline unit-factory
-    /// fixture. CaptureKind is the existing public opt-in parameter Archie
-    /// can pass while its dependency remains pinned to the previous revision.
+    /// Shared input-unit factory boundary for live capture and offline fixtures.
     func startCaptureInput(now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
                            note: (String) -> Void = { AppController.note($0) },
                            make: (CaptureVoiceProcessing.Unit) throws -> CaptureInputUnit) throws {
-        let epoch = lock.withLock { engineEpoch }
-        let requested = kind == .conversation && conversationVoiceProcessingEnabled
-        // Keep dictation and Bluetooth's existing device-query/IO sequence.
-        let input = requested ? (selectedDevice == .builtIn ? .builtin : route.eligibility()?.0) : nil
-        let bluetooth: Bool? = !requested ? false : input == .bluetooth ? true : route.outputIsBluetooth()
-        // 1.29.21 (Item 1): the eligible attempt is bounded on the health clock and never retried once given up.
-        let eligible = requested && input == .builtin && bluetooth == false
-        if eligible, lock.withLock({ stats.voiceProcessingGivenUp }) {
-            lock.withLock { stats.voiceProcessing = "unavailable" }
-            return try make(.halout).start()
-        }
-        lock.withLock { voiceProcessingDeadline = eligible ? now() + CaptureVoiceProcessing.startBound : nil; voiceProcessingBufferDeadline = nil
-            voiceProcessingStartInFlight = eligible; voiceProcessingStartDeadline = voiceProcessingDeadline; voiceProcessingStartEpoch = epoch }
-        defer { lock.withLock { voiceProcessingStartInFlight = false } }
-        let state = try CaptureVoiceProcessing.start(requested: requested, builtin: input == .builtin,
-            bluetooth: bluetooth, make: { mode in
-                var unit = try make(mode)
-                if mode == .vpio {
-                    let start = unit.start
-                    unit.start = {
-                        try self.lock.withLock {
-                            guard self.engineEpoch === epoch else { throw CancellationError() }
-                        }
-                        try start()
-                    }
-                }
-                return unit
-            }, note: note, stateChanged: { state in
-                self.lock.withLock {
-                    guard self.engineEpoch === epoch else { return }
-                    self.stats.voiceProcessing = state.rawValue
-                    if state == .fallback { self.voiceProcessingFallbackPending = true }
-                }
-            }, settle: { adopted in try self.lock.withLock {
-                guard self.engineEpoch === epoch else { throw CancellationError() }
-                defer { self.voiceProcessingDeadline = nil }
-                if adopted {
-                    self.stats.voiceProcessing = "on"; self.stats.voiceProcessingGivenUp = false
-                    self.voiceProcessingBufferDeadline = now() + CaptureVoiceProcessing.startBound; self.feed.restartInputHealth(at: now())
-                }
-                return self.voiceProcessingDeadline != nil
-            } })
-        lock.withLock {
-            if engineEpoch === epoch {
-                if stats.voiceProcessing == "fallback" { feed.restartInputHealth(at: now()) }
-                if eligible, state == .unavailable { stats.voiceProcessingGivenUp = true }
-                voiceProcessingFallbackPending = false
-            }
-        }
+        try make(.halout).start()
     }
 
-    private var voiceProcessingEngine = false
     var fallbackBuiltInSelector = CaptureBuiltInSelector()
 
     private func builtInHardwareFormatValid() throws -> Bool {
@@ -1838,79 +1753,22 @@ public final class AudioRecorder: CaptureEngine {
     /// `make`: the start-unit factory (nil = `makeCaptureInputUnit`; the 1.29 offline seam supplies its fake engine's).
     private func installTapAndStart(make: ((CaptureVoiceProcessing.Unit) throws -> CaptureInputUnit)? = nil) throws {
         let make = make ?? offlineConversationEngine?.make ?? makeCaptureInputUnit
-        // A configuration notification must not re-enable the graph this capture rejected.
-        if lock.withLock({ stats.voiceProcessing == "fallback" }) {
-            try make(.halout).start()
-        } else {
-            try startCaptureInput(make: make)
-        }
+        try startCaptureInput(make: make)
     }
 
     private func makeCaptureInputUnit(_ mode: CaptureVoiceProcessing.Unit) throws -> CaptureInputUnit {
-        if mode == .vpio {
-            var vpFormat: AVAudioFormat?
-            return CaptureInputUnit(start: {
-                do { try self.installConvertingTapAndStart(reconcilingStaleOutput: false, vpFormat: vpFormat) }
-                catch { throw CaptureVoiceProcessing.Refusal(reason: "start_refused", code: (error as NSError).code) }
-            }, dispose: {
-                self.teardownEngine()
-            }, configure: { ducking in
-                do {
-                    try captureObjC {
-                        let input = try self.requireEngine().inputNode
-                        // A throwing enable can leave the graph partially changed too.
-                        self.voiceProcessingEngine = true
-                        if !input.isVoiceProcessingEnabled { try input.setVoiceProcessingEnabled(true) }
-                        guard input.isVoiceProcessingEnabled else {
-                            throw CaptureVoiceProcessing.Refusal(reason: "enable_refused")
-                        }
-                        // 1.29.14: wire VPIO's output (mixer → output) before start, so a host speech player
-                        // joins this unit's echo reference without re-wiring a running graph.
-                        let engine = try self.requireEngine(), rate = [input.outputFormat(forBus: 0).sampleRate, engine.outputNode.outputFormat(forBus: 0).sampleRate].first { $0 > 0 } ?? 48_000
-                        guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1) else { throw CaptureVoiceProcessing.Refusal(reason: "enable_refused") }
-                        vpFormat = format; engine.connect(engine.mainMixerNode, to: engine.outputNode, format: format)
-                    }
-                } catch {
-                    throw CaptureVoiceProcessing.Refusal(reason: "enable_refused")
-                }
-                do {
-                    try captureObjC {
-                        let input = try self.requireEngine().inputNode
-                        input.voiceProcessingOtherAudioDuckingConfiguration = ducking
-                        let actual = input.voiceProcessingOtherAudioDuckingConfiguration
-                        guard !actual.enableAdvancedDucking.boolValue, actual.duckingLevel == .min else {
-                            throw CaptureVoiceProcessing.Refusal(reason: "ducking_refused")
-                        }
-                    }
-                } catch {
-                    throw CaptureVoiceProcessing.Refusal(reason: "ducking_refused")
-                }
-            }, hardwareChannels: {
-                try captureObjC { try self.requireEngine().inputNode.inputFormat(forBus: 0).channelCount }
-            })
-        }
-        return CaptureInputUnit(start: {
-            let fallback = self.lock.withLock { self.stats.voiceProcessing == "fallback" }
-            let budget = fallback ? CaptureBuiltInSelector.Budget() : nil
-            if self.voiceProcessingEngine { self.teardownEngine() }
+        CaptureInputUnit(start: {
             if self.lock.withLock({ self.engine == nil }) {
                 try self.rebuild()
-                if !fallback, self.selectedDevice == .builtIn {
-                    try self.selectPlainBuiltIn(budget: budget)
+                if self.selectedDevice == .builtIn {
+                    try self.selectPlainBuiltIn(budget: nil)
                 }
             }
-            if let budget {
-                return try self.fallbackBuiltInSelector.startFallback(budget: budget,
-                    hardwareFormatValid: self.builtInHardwareFormatValid,
-                    select: self.explicitlySelectBuiltIn, rebuild: self.rebuild,
-                    start: { try self.installLegacyTapAndStart(fallbackBudget: budget) },
-                    note: { AppController.note($0) })
-            }
-            try self.installLegacyTapAndStart(fallbackBudget: budget)
+            try self.installLegacyTapAndStart()
         }, dispose: {})
     }
 
-    private func installLegacyTapAndStart(fallbackBudget: CaptureBuiltInSelector.Budget? = nil) throws {
+    private func installLegacyTapAndStart() throws {
         // v1.10 (L1): on Bluetooth after the first configuration notification, no rebuild and no
         // client-format alignment: the tap takes the node's own format and `consume` converts it.
         if lock.withLock({ ioGuard.convertsInTap }) { return try installConvertingTapAndStart() }
@@ -1920,15 +1778,12 @@ public final class AudioRecorder: CaptureEngine {
                 let hardware = input.inputFormat(forBus: 0), output = input.outputFormat(forBus: 0)
                 let hw = TapFormatPlan.Format(sampleRate: hardware.sampleRate, channels: hardware.channelCount)
                 let out = TapFormatPlan.Format(sampleRate: output.sampleRate, channels: output.channelCount)
-                // The fallback owns the wait/rebuild/select budget. Do not let the
-                // ordinary format plan rebuild immediately into another unbound node.
-                if fallbackBudget != nil, !hw.isValid { throw TapFormatPlan.Mismatch(hardware: hw, output: out) }
                 return (hw, out)
             }, align: {
                 try ioOp(.align) { try AudioDevices.alignClientFormat(on: requireEngine().inputNode) }
             }, rebuild: {
                 try rebuild()
-                if fallbackBudget != nil || selectedDevice == .builtIn { try selectPlainBuiltIn(budget: fallbackBudget) }
+                if selectedDevice == .builtIn { try selectPlainBuiltIn(budget: nil) }
             })
             let input = try requireEngine().inputNode
             let hardware = input.inputFormat(forBus: 0)
@@ -1964,14 +1819,8 @@ public final class AudioRecorder: CaptureEngine {
         var description: String { "in_place_format:\(reason)" }
     }
 
-    /// 1.29.3: every plain stopped graph may re-pin a stale output bus (the HFP bring-up stopped it).
-    /// Running graphs and VPIO graphs retain native format ownership and the nil-format tap.
     private func mayReconcileStaleOutput() -> Bool {
-        // VPIO owns its format; stats.voiceProcessing is still "off" during its initial start.
-        guard !voiceProcessingEngine else { return false }
-        // FR1-B: "fallback" is the same plain `.halout` engine after VPIO was refused.
-        let plain = lock.withLock { ["off", "unavailable", "fallback"].contains(stats.voiceProcessing) }
-        return plain && engineNative.isRunning() == false
+        engineNative.isRunning() == false
     }
 
     /// The hands-off re-attach: tap in the input node's current output format (`nil`: the bus is left as it is),
@@ -1983,7 +1832,7 @@ public final class AudioRecorder: CaptureEngine {
     /// format and verify the node's output before prepare/start. Equal formats keep `nil`.
     /// Invalid hardware (0 Hz / 0 channels) throws dictate.in_place_format code 1 before native start; on a dictation
     /// retap this becomes config_retap_error → .failed → the same restart request previously made for -10868.
-    private func installConvertingTapAndStart(reconcilingStaleOutput: Bool? = nil, vpFormat: AVAudioFormat? = nil) throws {
+    private func installConvertingTapAndStart(reconcilingStaleOutput: Bool? = nil) throws {
         let reconciling = reconcilingStaleOutput ?? mayReconcileStaleOutput()
         let native = engineNative                  // 1.29: this recorder's AVAudioEngine (or the offline seam's fake)
         try captureObjC {
@@ -1992,7 +1841,7 @@ public final class AudioRecorder: CaptureEngine {
             if mismatch {
                 AppController.note("bt_reattach_converted=1 hw=\(Int(hardware.sampleRate))Hz/\(hardware.channelCount)ch out=\(Int(output.sampleRate))Hz/\(output.channelCount)ch")
             }
-            var requested: AVAudioFormat? = vpFormat
+            var requested: AVAudioFormat? = nil
             // T5-h: on every eligible plain stopped graph the hardware is validated BEFORE tap/prepare/start, independently
             // of equality (an equal 0 Hz / 0 ch pair is as unusable as a mismatched one). VALID equal formats keep the nil tap.
             if reconciling {
@@ -2050,17 +1899,10 @@ public final class AudioRecorder: CaptureEngine {
         if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
         configObserver = nil
         // Drop even a poisoned engine; replacing it here would allocate while idle.
-        defer { voiceProcessingEngine = false; lock.withLock { engine = nil; engineIdentity = CaptureEpoch() } }
+        defer { lock.withLock { engine = nil; engineIdentity = CaptureEpoch() } }
         let calls: [() throws -> Void] = [
             { try self.removeTap() },
             { try captureObjC { self.engine?.stop() } },
-            {
-                if self.voiceProcessingEngine {
-                    CaptureVoiceProcessing.disableBeforeTeardown({
-                        try self.requireEngine().inputNode.setVoiceProcessingEnabled(false)
-                    }, note: { AppController.note($0) })
-                }
-            },
             { try captureObjC { self.engine?.reset() } }
         ]
         let clean = CaptureConfigurationRecovery.teardown(calls) {
@@ -2196,7 +2038,7 @@ public final class AudioRecorder: CaptureEngine {
             if retainsCapturedSamples { samples.append(contentsOf: preRoll) }
             keptFrameCount = preRoll.count
             failureReported = false
-            stats.builtinFramesAfterFallback = stats.voiceProcessing == "fallback" ? preRoll.count : 0
+            stats.builtinFramesAfterFallback = 0
             pendingPCM = WAVEncoder.pcm16(from: preRoll)
             levelTimer?.cancel()
             levelTimer = nil
@@ -2263,21 +2105,15 @@ public final class AudioRecorder: CaptureEngine {
             builtinConversationHealthTick(epoch: epoch)
             return
         }
-        // Do not probe a graph while its fallback device is still settling.
-        if lock.withLock({ engineEpoch !== epoch || voiceProcessingFallbackPending || routeApplying || routeGeneration != appliedRouteGeneration }) { return }
-        let inFlight: (Bool, String?) = lock.withLock {
-            guard engineEpoch === epoch, voiceProcessingStartInFlight else { return (false, nil) }
-            return (true, voiceProcessingStartTimeoutLocked(at: ProcessInfo.processInfo.systemUptime))
-        }
-        if let note = inFlight.1 { AppController.note(note) }
+        // Do not probe a graph while a route apply is settling.
+        if lock.withLock({ engineEpoch !== epoch || routeApplying || routeGeneration != appliedRouteGeneration }) { return }
         let unit: BuiltinCapture? = lock.withLock { builtinActive && engineEpoch === epoch ? builtin : nil }
         // Device read-back every tick (L1): a mismatch marks the built-in dead, never ignored.
         let check = unit?.deviceCheck()
         // v1.12 (L2): the headset client's observed IO state (engine or AUHAL unit).
         let probe: (AVAudioEngine?, HeadsetCapture?) = lock.withLock { (engine, headsetUnitActive ? headsetUnit : nil) }
         let headsetRunning: Bool?
-        if inFlight.0 { headsetRunning = nil }
-        else if offlineConversationEngine != nil, probe.1 == nil {
+        if offlineConversationEngine != nil, probe.1 == nil {
             headsetRunning = engineNative.isRunning() ?? false
         } else {
             headsetRunning = probe.1.map { $0.isRunning } ?? probe.0.map { engine in
@@ -2314,7 +2150,7 @@ public final class AudioRecorder: CaptureEngine {
                 driftNote = check.note
             }
         }
-        let (out, fallback) = inputHealthTickLocked(at: now)
+        let out = inputHealthTickLocked(at: now)
         for note in out.notes {
             if note.hasPrefix("bridge_switch=headset") { instrumentation.takeover(at: now) }
             if note.hasPrefix("bridge_switchback=") { instrumentation.fallback(at: now) }
@@ -2329,21 +2165,6 @@ public final class AudioRecorder: CaptureEngine {
         if let rebuild { rebuildBuiltin(rebuild, reason: .drift, epoch: epoch) }
         out.notes.forEach { AppController.note($0) }
         if let (unit, queue) = deadUnit { stopBuiltinUnit(unit, queue: queue, epoch: epoch) }
-        if fallback {
-            onExecutor { [weak self] in
-                guard let self else { return }
-                do {
-                    try self.recoverVoiceProcessingInput(epoch: epoch,
-                        now: { ProcessInfo.processInfo.systemUptime }, make: self.makeCaptureInputUnit)
-                } catch {
-                    self.teardownEngine()
-                    self.lock.withLock {
-                        if self.engineEpoch === epoch { self.voiceProcessingFallbackPending = false }
-                    }
-                    self.reportEngineFailure(epoch: epoch)
-                }
-            }
-        }
         if obligationDue { onExecutor { [weak self] in self?.obligationReattach(epoch: epoch) } }
         if escalate {
             // v1.12 (L2): the obligation's re-attach brought no IO — one restart through the episode.
@@ -2354,45 +2175,8 @@ public final class AudioRecorder: CaptureEngine {
     }
 
     /// Called under the recorder lock by both the independent health clock and offline fixtures.
-    private func inputHealthTickLocked(at now: TimeInterval) -> (CaptureFeed.TickOutput, Bool) {
-        if voiceProcessingFallbackPending { return (CaptureFeed.TickOutput(), false) }
-        if stats.voiceProcessing == "on", let deadline = voiceProcessingBufferDeadline, stats.firstBufferMs == nil, now >= deadline {
-            voiceProcessingBufferDeadline = nil
-            voiceProcessingFallbackPending = true
-            // Reject late callbacks from the graph we just decided to discard.
-            tapEpoch = CaptureEpoch()
-            return (CaptureFeed.TickOutput(), true)
-        }
-        var out = feed.tick(at: now)
-        if let note = voiceProcessingStartTimeoutLocked(at: now) { out.notes.append(note) }
-        return (out, false)
-    }
-
-    private func voiceProcessingStartTimeoutLocked(at now: TimeInterval) -> String? {
-        guard let deadline = voiceProcessingDeadline, now >= deadline else { return nil }
-        voiceProcessingDeadline = nil
-        stats.voiceProcessing = "unavailable"
-        stats.voiceProcessingGivenUp = true
-        return "voice_processing=unavailable reason=start_timeout"
-    }
-
-    /// Runs on the engine executor, with the same epoch, lease and accumulated PCM.
-    private func recoverVoiceProcessingInput(epoch: CaptureEpoch, now: () -> TimeInterval,
-        make: (CaptureVoiceProcessing.Unit) throws -> CaptureInputUnit) throws {
-        guard lock.withLock({ engineEpoch === epoch && voiceProcessingFallbackPending }) else { return }
-        _ = try CaptureVoiceProcessing.startFallback(reason: "no_input", make: make,
-            note: { AppController.note($0) }, stateChanged: { state in
-                self.lock.withLock { if self.engineEpoch === epoch { self.stats.voiceProcessing = state.rawValue } }
-            })
-        let resumed = lock.withLock {
-            guard engineEpoch === epoch else { return false }
-            feed.restartInputHealth(at: now())
-            voiceProcessingFallbackPending = false
-            captureRunning = true
-            return true
-        }
-        if resumed { recording = true }
-        else { teardownEngine() }
+    private func inputHealthTickLocked(at now: TimeInterval) -> CaptureFeed.TickOutput {
+        feed.tick(at: now)
     }
 
     /// Hardware-free fixture boundary: the real input policy, lease, feed and health path.
@@ -2456,9 +2240,6 @@ public final class AudioRecorder: CaptureEngine {
         return done.wait(timeout: .now() + 5) == .success
     }
 
-    /// The same graph marker assigned by the real VPIO configure, before its start/state callback.
-    func offlineVoiceProcessingConfigure() { voiceProcessingEngine = true }
-
     /// Count the injected native start through the same operation guard as the live engine.
     func offlineInputStarted(_ start: () throws -> Void) rethrows { try ioOp(.start, start) }
 
@@ -2467,9 +2248,7 @@ public final class AudioRecorder: CaptureEngine {
     func offlineInputHealthTick(at time: TimeInterval,
         now: (() -> TimeInterval)? = nil,
         make: (CaptureVoiceProcessing.Unit) throws -> CaptureInputUnit) throws -> CaptureFeed.TickOutput {
-        let (epoch, evaluation) = lock.withLock { (engineEpoch, inputHealthTickLocked(at: time)) }
-        if evaluation.1 { try recoverVoiceProcessingInput(epoch: epoch, now: now ?? { time }, make: make) }
-        return evaluation.0
+        lock.withLock { inputHealthTickLocked(at: time) }
     }
 
     func offlineInputFrames(_ frames: [Float], at time: TimeInterval, source: CaptureBridge.Source = .headset) -> [Float] {
@@ -2490,13 +2269,9 @@ public final class AudioRecorder: CaptureEngine {
         lock.lock()
         let now = ProcessInfo.processInfo.systemUptime
         let stoppedEpoch = engineEpoch
-        let vpStartDeadline = voiceProcessingStartInFlight ? voiceProcessingStartDeadline : nil
         flushEpoch = stoppedEpoch
         flushBuiltinTap = builtinBindVerified && !failureReported ? tapEpoch : nil
         engineEpoch = CaptureEpoch()
-        voiceProcessingFallbackPending = false
-        voiceProcessingDeadline = nil
-        voiceProcessingBufferDeadline = nil
         verifying = nil
         lifecycleAttemptPending = false
         tapEpoch = CaptureEpoch()
@@ -2512,9 +2287,7 @@ public final class AudioRecorder: CaptureEngine {
             stats.captureIntervals = feed.evidence.intervalsNote
             stats.speechSections = feed.evidence.finalSpeechSections
             stats.recordingMs = captureBoundary.map { max(0, Int(((now - $0) * 1000).rounded())) } ?? 0
-            if stats.voiceProcessing != "fallback" {
-                stats.builtinFramesAfterFallback = feed.bridge.builtinFramesAfterFallback
-            }
+            stats.builtinFramesAfterFallback = feed.bridge.builtinFramesAfterFallback
             stats.builtinBackend = feed.bridge.bridgeSource == "none" ? nil : builtin.backend
             // v1.10 (L1): the teardown queued below is this dictation's last stop.
             if engine != nil || headsetUnitActive { ioGuard.record(.stop) }
@@ -2599,17 +2372,6 @@ public final class AudioRecorder: CaptureEngine {
                 AppController.note("lease_released=\(releasing.serial) state=\(state == .released ? "released" : "quarantined") \(releasing.note)")
             }
             releasing.release()
-            if let deadline = vpStartDeadline {
-                let abandon = { [self] in
-                    let abandoned = lock.withLock { () -> Bool in
-                        guard voiceProcessingStartInFlight, voiceProcessingStartEpoch === stoppedEpoch else { return false }
-                        abandonedVoiceProcessingStartValue = true; return true
-                    }
-                    if abandoned { AppController.note("vp_start_abandoned=1"); releasing.partReleased(.headset) }
-                }
-                if now >= deadline { abandon() }
-                else { healthQueue.asyncAfter(deadline: .now() + (deadline - now) + 0.05, execute: abandon) }
-            }
             // A wedged built-in queue never acknowledges: the lease is quarantined, never reused.
             // v1.27 FR1-C: nor does a replaced unit's teardown that never completes — the built-in part is
             // acknowledged only after the current AND every retired queue ran what was queued on it.
@@ -2830,7 +2592,6 @@ public final class AudioRecorder: CaptureEngine {
         }
         keptFrameCount += chunk.count
         if retainsCapturedSamples { samples.append(contentsOf: chunk) }
-        if stats.voiceProcessing == "fallback" { stats.builtinFramesAfterFallback += chunk.count }
         // Accumulate even before the transcriber attaches; nothing after the
         // recording boundary is discarded during asynchronous hardware startup.
         let pcm16 = WAVEncoder.pcm16(from: chunk)

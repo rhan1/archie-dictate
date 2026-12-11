@@ -18,7 +18,7 @@ struct CaptureRouteProbe {
     /// v1.13 (L2): the Bluetooth headset is already on HFP (read-only rate/transport of the default output).
     var hfpAlready: () -> Bool = { false }
 
-    /// Nil is an unreadable route; conservatively decline VPIO.
+    /// Nil indicates an unreadable route.
     var outputIsBluetooth: () -> Bool? = { false }
 
     /// BT1 (v1.19): watches the system default input for one Bluetooth dictation. The handler gets the

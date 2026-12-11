@@ -71,7 +71,7 @@ public struct CaptureHealth: Sendable {
     private var builtin = SourceState()
     private var headset = SourceState()
     public private(set) var boundary: TimeInterval?
-    /// H1: only the never-first-buffer deadline moves when silent VP is replaced by plain input.
+    /// Only the never-first-buffer deadline moves when input health restarts.
     /// The recording boundary and duration/evidence stay attached to the original capture.
     private var firstInputSince: TimeInterval?
     public private(set) var lastUseful: TimeInterval?

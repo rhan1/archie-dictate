@@ -27,7 +27,7 @@ struct CaptureBuiltInSelector {
         while budget.attempts < 10 {
             budget.attempts += 1
             do {
-                // A fresh engine may still expose 0 Hz / 0 ch after VPIO teardown,
+                // A fresh engine may still expose 0 Hz / 0 ch,
                 // even when the system default already names the built-in device.
                 if !budget.requiresExplicitSelection, try defaultIsBuiltIn(), try hardwareFormatValid() {
                     note("builtin_select=skipped_default")

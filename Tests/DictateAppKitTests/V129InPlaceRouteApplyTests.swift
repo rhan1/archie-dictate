@@ -366,7 +366,7 @@ struct V129InPlaceRouteApplyTests {
         #expect(s.rig.rebuilds == 0)
         #expect(engine.counts == (2, 1, 2))                        // one removal, one new tap, one start
         #expect(s.recorder.currentLease === lease)
-        #expect(s.states.all == [.routeChangePending(generation: 1), .routeSettled(generation: 1, voiceProcessing: "unavailable")])
+        #expect(s.states.all == [.routeChangePending(generation: 1), .routeSettled(generation: 1, voiceProcessing: "off")])
         #expect(note.hasPrefix("conv_apply=in_place reason=same_device bound=77/\"\(Self.sonyUID)\" consecutive=1 gen=1"))
         #expect(note.contains("engine_running=0"))
         // The old tap stays fenced after settle; the new tap delivers current PCM.
@@ -537,7 +537,7 @@ struct V129InPlaceRouteApplyTests {
         #expect(Self.outcome(note) == "I")
         #expect(note.contains("engine_running=1"))
         #expect(s.rig.engine === engine && s.rig.rebuilds == 0)
-        #expect(s.states.settled == [.routeSettled(generation: 1, voiceProcessing: "unavailable")])
+        #expect(s.states.settled == [.routeSettled(generation: 1, voiceProcessing: "off")])
         _ = s.recorder.stop()
         print("F1 GREEN T-2r running_engine=1 watch_only_change=1 outcome=in_place rebuilds=0")
     }
@@ -631,7 +631,7 @@ struct V129InPlaceRouteApplyTests {
         #expect(old.counts.installs == 1)                          // never retapped after the failed removal
         #expect(s.rig.rebuilds == 1)
         #expect(s.rig.engine !== old && s.rig.engine.counts == (1, 0, 1))
-        #expect(s.states.settled == [.routeSettled(generation: 1, voiceProcessing: "unavailable")])
+        #expect(s.states.settled == [.routeSettled(generation: 1, voiceProcessing: "off")])
         let before = s.recorder.retainedFrameCount
         s.rig.engine.deliver(Self.sine(rate: 16_000, channels: 1, frames: 1_600))
         let current = s.recorder.retainedFrameCount - before
@@ -654,7 +654,7 @@ struct V129InPlaceRouteApplyTests {
             #expect(Self.field("consecutive", note) == "0")
             #expect(s.rig.rebuilds == 1)
             #expect(!old.hasTap)                                   // the partial tap was removed by the teardown
-            #expect(s.states.settled == [.routeSettled(generation: 1, voiceProcessing: "unavailable")])
+            #expect(s.states.settled == [.routeSettled(generation: 1, voiceProcessing: "off")])
             let before = s.recorder.retainedFrameCount
             s.rig.engine.deliver(Self.sine(rate: 16_000, channels: 1, frames: 1_600))
             #expect(s.recorder.retainedFrameCount > before)
@@ -777,25 +777,6 @@ struct V129InPlaceRouteApplyTests {
             _ = s.recorder.stop()
             print("F1 GREEN T-b1c in=\(Int(rate))Hz/\(channels)ch out_frames_1s=\(kept) chunks=\(pcm.count / AudioRecorder.chunkSamples) peak=\(peak)")
         }
-    }
-
-    // MARK: - T-vp
-
-    @Test func inPlaceKeepsTheVoiceProcessingVerdictRebuildReevaluates() throws {
-        let s = try Self.start()                                   // VP requested; Bluetooth refuses it: unavailable
-        try Self.apply(s)
-        #expect(Self.outcome(s.recorder.conversationApplyNote) == "I")
-        let inPlace = s.states.settled.last
-        #expect(inPlace == .routeSettled(generation: 1, voiceProcessing: "unavailable"))
-        // Rebuild control: the policy re-evaluates (Bluetooth: unavailable; prefs off: off).
-        s.recorder.conversationVoiceProcessingEnabled = false
-        s.rig.defaultDevice = 78
-        s.rig.fingerprint = "headset:78:16000:1:1"
-        try Self.apply(s, invalidated: false)
-        #expect(s.recorder.conversationApplyNote.hasPrefix("conv_apply=rebuild reason=device_changed"))
-        #expect(s.states.settled.last == .routeSettled(generation: 2, voiceProcessing: "off"))
-        _ = s.recorder.stop()
-        print("F1 GREEN T-vp in_place_settled_vp=unavailable rebuild_reevaluated_vp=off")
     }
 
     // MARK: - T-c2 release window

@@ -166,8 +166,8 @@ public struct CaptureFeed {
     public mutating func start(defaultInput: CaptureBridge.DefaultInput, hasBuiltin: Bool,
                                epoch: CaptureEpoch = CaptureEpoch(),
                                startupPolicy: CaptureHealth.StartupPolicy = .standard,
-                               sole: CaptureBridge.Source? = nil, voiceProcessing: Bool = false) {
-        bridge.start(defaultInput: defaultInput, hasBuiltin: hasBuiltin, epoch: epoch, sole: sole, voiceProcessing: voiceProcessing)
+                               sole: CaptureBridge.Source? = nil) {
+        bridge.start(defaultInput: defaultInput, hasBuiltin: hasBuiltin, epoch: epoch, sole: sole)
         ring.removeAll()
         standby.removeAll()
         headsetHistory.removeAll()
@@ -187,7 +187,7 @@ public struct CaptureFeed {
     public mutating func sourceStarted(_ source: CaptureBridge.Source, at time: TimeInterval) {
         health.sourceStarted(source, at: time)
     }
-    /// A silent VP graph was discarded. Give plain input its own first-buffer window,
+    /// Give plain input a fresh first-buffer window,
     /// preserving the recording boundary, bridge, evidence, timeline and captured frames.
     public mutating func restartInputHealth(at time: TimeInterval) { health.restartInput(at: time) }
     /// v1.27 (B1): the headset client's start or re-attach was called (true) / returned (false).

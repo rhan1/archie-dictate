@@ -182,114 +182,6 @@ struct V61CaptureLifetimeTests {
         return (recorder, builtin, headset, b)
     }
 
-    // MARK: - G02: Error Provenance / Fallback Diagnostics
-
-    @Test func g02RedGenericErrorLogMissingDomainFailsPredicate() {
-        // Known-bad legacy log predicate: historical logger formatted only select_err=\(code) without domain or phase.
-        func evaluateErrorLogProvenance(note: String) -> Bool {
-            note.contains("domain=") && note.contains("code=") && note.contains("phase=")
-        }
-        let legacyLog = "voice_processing=fallback_failed reason=select_err=1"
-        let verdict = evaluateErrorLogProvenance(note: legacyLog) ? "PASS" : "FAIL"
-        #expect(!evaluateErrorLogProvenance(note: legacyLog))
-        #expect(verdict == "FAIL")
-        print("G02 RED generic_error_log reason=select_err=1 domain=missing verdict=\(verdict)")
-    }
-
-    @Test func g02GreenImmediateThrowPreservesDomainCodePhaseTerminalMicStart() throws {
-        var notes: [String] = []
-        let expectedError = NSError(domain: "AudioDevices", code: 1, userInfo: [NSLocalizedDescriptionKey: "No built-in input"])
-
-        // When fallback make throws AudioDevices:1, startFallback notes domain, code, and phase
-        var thrown: Error?
-        do {
-            _ = try CaptureVoiceProcessing.start(
-                requested: true,
-                builtin: true,
-                bluetooth: false,
-                fallbackEnabled: true,
-                make: { mode in
-                    if mode == .vpio {
-                        throw CaptureVoiceProcessing.Refusal(reason: "multichannel_input")
-                    } else {
-                        throw expectedError
-                    }
-                },
-                note: { notes.append($0) }
-            )
-        } catch {
-            thrown = error
-        }
-
-        let nativeError = try #require(thrown as NSError?)
-        #expect(nativeError.domain == "AudioDevices")
-        #expect(nativeError.code == 1)
-
-        let failedNote = try #require(notes.first { $0.contains("voice_processing=fallback_failed") })
-        let errorNote = try #require(notes.first { $0.contains("voice_processing=fallback_error") })
-
-        #expect(failedNote.contains("reason=select_err=1"))
-        #expect(errorNote.contains("domain=AudioDevices"))
-        #expect(errorNote.contains("code=1"))
-        #expect(errorNote.contains("phase=plain_start"))
-
-        // Immediate thrown error is never relabeled mic_dead; in AudioRecorder / source policy
-        // an immediate throw during acquisition maps to mic_start (engine error).
-        let log = Log()
-        let (recorder, _, _, _) = Self.makeRecorder(name: "g02", log: log)
-        final class FailureTracker: @unchecked Sendable {
-            let lock = NSLock()
-            var failures: [CaptureFailure] = []
-            func record(_ f: CaptureFailure) { lock.withLock { failures.append(f) } }
-            var count: Int { lock.withLock { failures.count } }
-            var first: CaptureFailure? { lock.withLock { failures.first } }
-        }
-        let tracker = FailureTracker()
-        recorder.onCaptureFailure = { tracker.record($0) }
-
-        #expect(throws: Error.self) {
-            try recorder.offlineStartInput(at: 0.0) { mode in
-                if mode == .vpio {
-                    throw CaptureVoiceProcessing.Refusal(reason: "multichannel_input")
-                } else {
-                    throw expectedError
-                }
-            }
-        }
-
-        // Simulate terminal failure reporting: immediate failure maps to .engine (mic_start)
-        let failure = CaptureFailure(reason: .engine, framesKept: 0, sources: "startup_throw")
-        #expect(failure.reason == .engine) // mic_start, not mic_dead
-        #expect(failure.reason.rawValue != "mic_dead")
-
-        print("G02 GREEN immediate_throw domain=AudioDevices code=1 terminal=mic_start reports=1")
-    }
-
-    @Test func g02ControlInitialFallbackSucceedsPlainFramesPositiveNoTerminal() throws {
-        let log = Log()
-        let (recorder, _, _, _) = Self.makeRecorder(name: "g02-ctl", log: log)
-        var plainStarted = false
-        try recorder.offlineStartInput(at: 0.0) { mode in
-            if mode == .vpio {
-                throw CaptureVoiceProcessing.Refusal(reason: "multichannel_input")
-            } else {
-                plainStarted = true
-                return CaptureInputUnit(start: {}, dispose: {})
-            }
-        }
-
-        #expect(plainStarted)
-        #expect(recorder.stats.voiceProcessing == "fallback")
-
-        let chunk = [Float](repeating: 0.05, count: 2_400)
-        let delivered = recorder.offlineInputFrames(chunk, at: 0.1)
-        #expect(!delivered.isEmpty)
-        #expect(recorder.stats.builtinFramesAfterFallback > 0)
-
-        _ = recorder.stop()
-        print("G02 CONTROL initial_fallback starts=1 plain_frames_positive=1 terminal=none")
-    }
-
     // MARK: - G03: One Observed Device Change, One Replacement
 
     @Test func g03RedUncoalescedNotificationsRebuildPolicyFailsPredicate() throws {
@@ -392,7 +284,7 @@ struct V61CaptureLifetimeTests {
         // States settled
         let statesAfterApply = stateRecorder.all
         #expect(statesAfterApply.count == 2)
-        #expect(statesAfterApply[1] == .routeSettled(generation: 1, voiceProcessing: "unavailable"))
+        #expect(statesAfterApply[1] == .routeSettled(generation: 1, voiceProcessing: "off"))
 
         // Same broker lease token is preserved across reconfiguration!
         let activeLease = try #require(recorder.currentLease)
@@ -767,30 +659,11 @@ struct V61CaptureLifetimeTests {
         print("G12 CONTROL stalled_part state=quarantined release_proven=\(releaseProven) overlapping_host_starts=0")
     }
 
-    // MARK: - G13: VP Request Once and the Off Switch Works
-
-    @Test func g13RedHistoricalPrefOffKindConversationStillCreatesVPIO() throws {
-        // Known-bad control: when kind == .conversation without setting conversationVoiceProcessingEnabled = false
-        // (matching historical code where kind == .conversation unconditionally requested VP), VPIO is created.
-        let log = Log()
-        let (recorder, _, _, _) = Self.makeRecorder(name: "g13-red", log: log)
-        // Historical behavior left conversationVoiceProcessingEnabled true regardless of host VP-off preference:
-        var vpioCreated = 0
-        try recorder.offlineStartInput(at: 0.0) { mode in
-            if mode == .vpio { vpioCreated += 1 }
-            return CaptureInputUnit(start: {}, dispose: {}, configure: { _ in })
-        }
-        _ = recorder.stop()
-        let verdict = (vpioCreated == 0) ? "PASS" : "FAIL"
-        #expect(vpioCreated == 1)
-        #expect(verdict == "FAIL")
-        print("G13 RED pref_off_kind_conversation vpio_created=\(vpioCreated) verdict=\(verdict)")
-    }
+    // MARK: - G13: Plain Capture One Start Across Turns
 
     @Test func g13GreenPrefOffKindConversationSuppressesVPIOOneStartThreeTurns() throws {
         let log = Log()
         let (recorder, _, _, _) = Self.makeRecorder(name: "g13", log: log)
-        recorder.conversationVoiceProcessingEnabled = false // Explicit off preference
 
         final class ModeTracker: @unchecked Sendable {
             let lock = NSLock()
@@ -807,7 +680,7 @@ struct V61CaptureLifetimeTests {
             return CaptureInputUnit(start: {}, dispose: {})
         }
 
-        #expect(tracker.all == [.halout]) // Only plain halout created; VPIO suppressed!
+        #expect(tracker.all == [.halout]) // Only plain halout created
         #expect(recorder.stats.voiceProcessing == "off")
         #expect(physicalStarts == 1)
 
@@ -821,75 +694,5 @@ struct V61CaptureLifetimeTests {
         #expect(physicalStarts == 1) // One physical start across all 3 turns!
         _ = recorder.stop()
         print("G13 GREEN pref_off_kind_conversation vpio_created=0 physical_starts=1 turns=3")
-    }
-
-    @Test func g13ControlPrefOnBuiltinCreatesVPIOOnceAcrossTurns() throws {
-        let log = Log()
-        let (recorder, _, _, _) = Self.makeRecorder(name: "g13-on", log: log)
-        recorder.conversationVoiceProcessingEnabled = true
-
-        final class ModeTracker: @unchecked Sendable {
-            let lock = NSLock()
-            var modes: [CaptureVoiceProcessing.Unit] = []
-            func record(_ m: CaptureVoiceProcessing.Unit) { lock.withLock { modes.append(m) } }
-            var all: [CaptureVoiceProcessing.Unit] { lock.withLock { modes } }
-        }
-        let tracker = ModeTracker()
-
-        try recorder.offlineStartInput(at: 0.0) { mode in
-            tracker.record(mode)
-            return CaptureInputUnit(start: {}, dispose: {}, configure: { _ in })
-        }
-
-        #expect(tracker.all == [.vpio])
-        #expect(recorder.stats.voiceProcessing == "on")
-
-        // 3 turns without route changes do not request VPIO again
-        for turn in 1...3 {
-            let chunk = [Float](repeating: 0.01, count: 2_400)
-            _ = recorder.offlineInputFrames(chunk, at: Double(turn))
-        }
-
-        #expect(tracker.all.count == 1)
-        _ = recorder.stop()
-        print("G13 CONTROL pref_on builtin_vpio_requests=1 route_changes=0 turns=3")
-    }
-
-    @Test func g13ControlBluetoothAndDictationNeverCreateVPIO() throws {
-        let log = Log()
-        // 1. Bluetooth conversation route
-        let (btRecorder, _, _, _) = Self.makeRecorder(name: "g13-bt", log: log, input: .bluetooth)
-        btRecorder.conversationVoiceProcessingEnabled = true
-
-        final class Tracker: @unchecked Sendable {
-            let lock = NSLock()
-            var vpioCount = 0
-            func incVPIO() { lock.withLock { vpioCount += 1 } }
-            var count: Int { lock.withLock { vpioCount } }
-        }
-        let btTracker = Tracker()
-
-        try btRecorder.offlineStartInput(at: 0.0) { mode in
-            if mode == .vpio { btTracker.incVPIO() }
-            return CaptureInputUnit(start: {}, dispose: {})
-        }
-        #expect(btTracker.count == 0)
-        #expect(btRecorder.stats.voiceProcessing == "unavailable")
-        _ = btRecorder.stop()
-
-        // 2. Dictation kind
-        let dictTracker = Tracker()
-        let (dictRecorder, _, _, _) = Self.makeRecorder(name: "g13-dict", log: log, kind: .dictation)
-        dictRecorder.conversationVoiceProcessingEnabled = true
-
-        try dictRecorder.offlineStartInput(at: 0.0) { mode in
-            if mode == .vpio { dictTracker.incVPIO() }
-            return CaptureInputUnit(start: {}, dispose: {})
-        }
-        #expect(dictTracker.count == 0)
-        #expect(dictRecorder.stats.voiceProcessing == "off")
-        _ = dictRecorder.stop()
-
-        print("G13 CONTROL bluetooth vpio_created=0 dictation_vpio_created=0")
     }
 }

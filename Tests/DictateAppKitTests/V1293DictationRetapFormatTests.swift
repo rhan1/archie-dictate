@@ -19,10 +19,8 @@ struct V1293DictationRetapFormatTests {
     }
     static func show(_ format: AVAudioFormat?) -> String { format.map { String(Int($0.sampleRate)) } ?? "nil" }
 
-    /// V1292's dictation/bridge/lease setup, with an initial hardware argument. No existing rig/test is edited.
-    /// The VPIO control configures a fake .vpio unit using the SAME graph-marker assignment as real configure,
-    /// before its first start (while recorder stats are still off). Subsequent retaps retain that graph marker.
-    static func start(initial: AVAudioFormat, at time: TimeInterval, vpio: Bool = false) throws -> Session {
+    /// V1292's dictation/bridge/lease setup, with an initial hardware argument.
+    static func start(initial: AVAudioFormat, at time: TimeInterval) throws -> Session {
         let rig = V129.Rig(hardware: initial)
         let watches = D1.Watches()
         let log = V61CaptureLifetimeTests.Log()
@@ -34,20 +32,9 @@ struct V1293DictationRetapFormatTests {
         let broker = CaptureLeaseBroker()
         let recorder = AudioRecorder(builtin: { builtin }, headset: { headset }, backend: .engine, broker: broker, route: probe)
         recorder.kind = .dictation
-        final class ConfigureOnce { var pending: Bool; init(_ pending: Bool) { self.pending = pending } }
-        let configure = ConfigureOnce(vpio)
         let make: (CaptureVoiceProcessing.Unit) throws -> CaptureInputUnit = { [weak recorder] _ in
             CaptureInputUnit(start: {
-                if configure.pending {
-                    configure.pending = false
-                    _ = try CaptureVoiceProcessing.start(requested: true, builtin: true, bluetooth: false, make: { unit in
-                        #expect(unit == .vpio)
-                        return CaptureInputUnit(start: { try recorder?.offlineInstallConvertingTapAndStart() }, dispose: {},
-                                                configure: { _ in recorder?.offlineVoiceProcessingConfigure() })
-                    }, note: { _ in })
-                } else {
-                    try recorder?.offlineInstallConvertingTapAndStart()
-                }
+                try recorder?.offlineInstallConvertingTapAndStart()
             }, dispose: {})
         }
         recorder.offlineConversationEngine = OfflineConversationEngine(
@@ -72,10 +59,10 @@ struct V1293DictationRetapFormatTests {
     /// Snapshots on the executor, before any failed-retap restart can mask the outcome. Failed cases stop
     /// immediately AFTER the snapshot, retaining the real restart request counter and error diagnostics.
     static func run(initial: AVAudioFormat = format(44_100), changed: AVAudioFormat,
-                    running: Bool = false, vpio: Bool = false, outputEqualsHardware: Bool = false,
+                    running: Bool = false, outputEqualsHardware: Bool = false,
                     keep: ((Session, Outcome, TimeInterval) throws -> Void)? = nil) async throws -> Outcome {
         let t0 = ProcessInfo.processInfo.systemUptime - 3
-        let s = try start(initial: initial, at: t0, vpio: vpio)
+        let s = try start(initial: initial, at: t0)
         do {
             let engine = s.rig.engine
             #expect(engine.running)
@@ -150,12 +137,6 @@ struct V1293DictationRetapFormatTests {
     @Test func runningGraphKeepsNil() async throws {
         let o = try await Self.run(changed: Self.format(16_000), running: true)
         print("D3 CONTROL running hw=\(Self.show(o.hardware)) out=\(Self.show(o.before)) requested_tap=\(Self.show(o.requested)) start_error=\(o.startError)")
-        #expect(o.taps.count == 1 && o.requested == nil)
-    }
-
-    @Test func voiceProcessingGraphKeepsNilEvenWhileStatsAreOff() async throws {
-        let o = try await Self.run(changed: Self.format(16_000), vpio: true)
-        print("D3 CONTROL vpio requested_tap=\(Self.show(o.requested))")
         #expect(o.taps.count == 1 && o.requested == nil)
     }
 

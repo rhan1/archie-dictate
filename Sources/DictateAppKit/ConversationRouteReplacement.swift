@@ -82,8 +82,8 @@ struct EngineInputNative {
 }
 
 /// 1.29 test seam (nil in production): the conversation engine arm on a fake engine. `native` is the current fake
-/// engine's node; `rebuild` replaces the fake engine (production: `rebuild()`); `make` is the start-unit factory the
-/// voice-processing policy runs after a rebuild (production: `makeCaptureInputUnit`).
+/// engine's node; `rebuild` replaces the fake engine (production: `rebuild()`); `make` is the start-unit factory
+/// run after a rebuild (production: `makeCaptureInputUnit`).
 struct OfflineConversationEngine {
     var native: () -> EngineInputNative
     var rebuild: () throws -> Void

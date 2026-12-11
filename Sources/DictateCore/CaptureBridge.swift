@@ -158,11 +158,9 @@ public struct CaptureBridge {
         return bridgeSource == "builtin" && builtinFrames == 0 ? "builtin_no_audio" : nil
     }
 
-    /// 1.29.21 (archie-62822 Item 1): `voiceProcessing` = a built-in default input whose engine attempts voice
-    /// processing: the built-in unit carries until the engine's first buffer, which takes over at the continuity point.
     public mutating func start(defaultInput: DefaultInput, hasBuiltin: Bool,
                                epoch token: CaptureEpoch = CaptureEpoch(),
-                               sole: Source? = nil, voiceProcessing: Bool = false) {
+                               sole: Source? = nil) {
         self = CaptureBridge()
         epoch = token
         if sole == .builtin {
@@ -173,7 +171,7 @@ public struct CaptureBridge {
             builtinAlive = true
             return
         }
-        if defaultInput == .builtin { skipReason = voiceProcessing && hasBuiltin ? nil : "default_builtin" }
+        if defaultInput == .builtin { skipReason = "default_builtin" }
         else if defaultInput != .bluetooth { skipReason = "not_bluetooth" }
         else if !hasBuiltin { skipReason = "no_builtin" }
         bluetooth = defaultInput == .bluetooth

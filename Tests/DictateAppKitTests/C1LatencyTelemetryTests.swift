@@ -17,15 +17,4 @@ struct C1LatencyTelemetryTests {
         #expect(AudioRecorder.CaptureStats().startupFields == "engine_start_ms=0 first_buffer_ms=- voice_processing=off")
         print("C1 LATENCY live=unmeasured logged_fields=engine_start_ms,first_buffer_ms,voice_processing")
     }
-    @Test func nativeRefusalRemainsUnavailableEvenIfFallbackFails() {
-        struct StartFailed: Error {}
-        let recorder = C1VoiceProcessingTests().recorder()
-        #expect(throws: StartFailed.self) {
-            try recorder.startCaptureInput { _ in
-                CaptureInputUnit(start: { throw StartFailed() }, dispose: {})
-            }
-        }
-        #expect(recorder.stats.voiceProcessing == "unavailable")
-        #expect(recorder.stats.startupFields.contains("voice_processing=unavailable"))
-    }
 }

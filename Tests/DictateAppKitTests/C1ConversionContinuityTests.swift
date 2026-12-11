@@ -1,9 +1,10 @@
 import AVFoundation
+import DictateCore
 import Foundation
 import Testing
 @testable import DictateAppKit
 
-/// The processed (voice-processing) arm must not lose or repeat samples at callback boundaries.
+/// The capture converter must not lose or repeat samples at callback boundaries.
 /// One PCM second goes through the SAME production recorder converter either as one callback or as
 /// ten; no IO unit is involved. AVAudioConverter's sample-rate converter holds back its trailing
 /// look-ahead until end-of-stream (priming), and how much it holds depends on the call pattern
@@ -18,7 +19,19 @@ struct C1ConversionContinuityTests {
     struct Run { var live: [Float]; var tail: [Float]; var state: String; var flushed: [Float] { live + tail } }
 
     func converted(rate: Double, framesPerCallback: Int, mutation: Mutation = .none) throws -> Run {
-        let recorder = C1VoiceProcessingTests().recorder()
+        let log = CaptureLeaseRecorderTests.Log()
+        let recorder = AudioRecorder(
+            builtin: { CaptureLeaseRecorderTests.FakeBuiltin("builtin", log) },
+            broker: CaptureLeaseBroker(),
+            route: CaptureRouteProbe(
+                eligibility: { (.builtin, true) },
+                defaultInput: { 81 },
+                uid: { _ in "fixture" },
+                defaultInputName: { "fixture" },
+                outputIsBluetooth: { false }
+            )
+        )
+        recorder.kind = .conversation
         try recorder.startCaptureInput { _ in CaptureInputUnit(start: {}, dispose: {}) }
         var output: [Float] = []
         recorder.headsetNative.converted = { output += $0 }
@@ -56,7 +69,7 @@ struct C1ConversionContinuityTests {
         for rate in [48_000.0, 44_100.0] {
             let whole = try converted(rate: rate, framesPerCallback: Int(rate))
             let streamed = try converted(rate: rate, framesPerCallback: Int(rate) / 10)
-            #expect(whole.state == "on" && streamed.state == "on")
+            #expect(whole.state == "off" && streamed.state == "off")
             #expect(whole.flushed.count == 24_000)
             #expect(streamed.flushed.count == whole.flushed.count)
             let error = Self.maxError(whole.flushed, streamed.flushed)
