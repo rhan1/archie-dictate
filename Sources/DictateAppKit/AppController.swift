@@ -101,6 +101,8 @@ public final class AppController {
     private var foreignHFP = ForeignHFPLatch()
     private var foreignHFPPoll: Timer?
     nonisolated(unsafe) static var f10LegacyForTesting = false
+    /// RED seam (F10 fix round): true = hold at once when the stop-time destination read is still pending.
+    nonisolated(unsafe) static var f10PendingWaitLegacyForTesting = false
     private var destinationReadID = 0
     private var recordingTarget: InsertionTarget?
     /// 1.29.17 M1: the focused window/document when this recording started (read off the main thread).
@@ -1111,6 +1113,15 @@ public final class AppController {
             let report = pipeline
             let finalTimeline = timeline
             let finalResult = result
+            // 1.30.0 F10 fix round (read finding 4): the stop-time destination read runs off the main thread; when the
+            // text is ready first, wait for it (bounded 1 s) instead of holding text whose focus never moved.
+            if !Self.f10PendingWaitLegacyForTesting {
+                for _ in 0..<50 {
+                    let pending = await MainActor.run { myGeneration === self.generation && self.recordingDestinationPending }
+                    if !pending { break }
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                }
+            }
             await MainActor.run {
                 guard myGeneration === self.generation, self.machine.state == .transcribing else { return }
                 self.incrementalCleaner?.cancel()

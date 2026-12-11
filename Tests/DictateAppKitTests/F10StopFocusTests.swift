@@ -69,9 +69,11 @@ struct F10StopFocusTests {
             try await Task.sleep(nanoseconds: 1_000_000)
         }
     }
-    private func run(legacy: Bool, stop: InsertionTarget, after: InsertionTarget) async throws -> (Bool, Bool, Bool, Bool) {
+    private func run(legacy: Bool, stop: InsertionTarget, after: InsertionTarget,
+                     slowDestinationRead: Bool = false, waitLegacy: Bool = false) async throws -> (Bool, Bool, Bool, Bool) {
         AppController.f10LegacyForTesting = legacy
-        defer { AppController.f10LegacyForTesting = false }
+        AppController.f10PendingWaitLegacyForTesting = waitLegacy
+        defer { AppController.f10LegacyForTesting = false; AppController.f10PendingWaitLegacyForTesting = false }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("f10-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -95,6 +97,10 @@ struct F10StopFocusTests {
             frontmostTarget: { target }, manageMedia: false)
         let notes = F10Notes()
         deps.f10Note = { notes.add($0) }
+        if slowDestinationRead {
+            // The real AX read runs on a background queue; this one takes 300 ms and finds the same window.
+            deps.focusDestination = { Thread.sleep(forTimeInterval: 0.3); return FocusDestination(pid: 202, window: AnyHashable("w1"), document: nil) }
+        }
         let controller = AppController(keyStore: keys, paths: AppPaths(home: root), surface: .none, mode: .dictate,
             dependencies: deps, quotaFileURL: root.appendingPathComponent("quota.json"), keytermsURL: root.appendingPathComponent("keyterms.txt"))
         let engine = DictationEngine(controller: controller)
@@ -131,5 +137,13 @@ struct F10StopFocusTests {
         let green = try await run(legacy: false, stop: slack, after: slack)
         #expect(red.0 && !red.1 && green.0 && !green.1)
         print("P GREEN same_window_pastes=1")
+    }
+    @Test func slow_destination_read_still_pastes() async throws {
+        let red = try await run(legacy: false, stop: warp, after: warp, slowDestinationRead: true, waitLegacy: true)
+        #expect(!red.0 && red.1)
+        print("P RED slow_destination_read_still_pastes outcome=held")
+        let green = try await run(legacy: false, stop: warp, after: warp, slowDestinationRead: true)
+        #expect(green.0 && !green.1)
+        print("P GREEN slow_destination_read_still_pastes outcome=pasted")
     }
 }
